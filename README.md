@@ -24,6 +24,27 @@ Approvals last only while the asking connection is open.
 Any MCP client can run the same command over stdio. The first call starts the
 app; grant it Accessibility and Screen Recording in System Settings.
 
+## Host interface
+
+A host app (Dozer) can show what agents do and control the helper over the same
+socket, as the `Controller` role. The helper accepts that role only from a
+process that is `com.byteboy.dozer`, signed with the helper's own certificate,
+with the hardened runtime. A host should check the helper the same way before
+launching it (`ladder_codesign::verify_at`).
+
+Requests, on top of the menu-bar ones (status, stop, resume):
+
+- `subscribe` — status, the windows of approved apps and the activity log, then
+  each change.
+- `watch` / `unwatch` — live frames of one window of an app some connected agent
+  may view (at most 10 a second, long edge 1600, only the newest kept).
+- `show` — bring that app to the front so you can take over.
+- `quit` — end the helper.
+
+Events: `status`, `windows`, `activity`, `frame`, `no_frames`. A host cannot
+approve anything; approval stays in the helper's own window. Frames and the
+activity log are kept in memory only, and the log never holds typed text.
+
 ## Security
 
 - Every app is approved by you, in the helper's window, per connection. Looking

@@ -15,6 +15,8 @@ Run on one Mac against the self-signed build, driven over `ladder mcp`.
 | Electron (GeoGebra): look, click by position, single keys | |
 | iOS simulator in Device Hub: start, tap, swipe | |
 | "全部停止" during repeated actions | stopped at the next action, said that input had already been sent |
+| Stop stays in force after the helper restarts | until "继续" |
+| `claude -p` end to end | listed windows, looked, clicked, typed a line into TextEdit, looked again; the text was there |
 
 ## Found and fixed during acceptance
 
@@ -37,7 +39,6 @@ because the window cannot be checked for a password field.
 
 ## Not run
 
-- `claude -p` end to end with the P2 tools
 - menu rows absent from the list, checked by eye on a real app
 - two agents contending for one window (unit tests only)
 - browser login page, save dialog

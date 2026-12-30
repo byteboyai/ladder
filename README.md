@@ -41,7 +41,9 @@ Requests, on top of the menu-bar ones (status, stop, resume):
 - `show` — bring that app to the front so you can take over.
 - `quit` — end the helper.
 
-Events: `status`, `windows`, `activity`, `frame`, `no_frames`. A host cannot
+Events: `status`, `windows`, `activity`, `frame`, `no_frames`. After
+`no_frames` with `minimized` the watch stays and frames resume when the window
+is restored; after any other reason, `watch` again. A host cannot
 approve anything; approval stays in the helper's own window. Frames and the
 activity log are kept in memory only, and the log never holds typed text.
 

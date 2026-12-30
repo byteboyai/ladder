@@ -106,6 +106,9 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
 const TICK: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 
+/// Between answering `quit` and doing it.
+const QUIT_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
 struct Session {
     conn: u64,
     role: Role,
@@ -208,6 +211,8 @@ async fn handle<D: Desktop, A: Approver + 'static>(
     // Set once a controller has subscribed.
     let mut feed: Option<Feed> = None;
     let mut tick = tokio::time::interval(TICK);
+    // Ticks missed while a slow host was being written to are not made up.
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let mut out = Vec::new();
         let (mut close, mut quit, mut refresh) = (false, false, false);
@@ -298,6 +303,17 @@ async fn handle<D: Desktop, A: Approver + 'static>(
             let events = feed.tick(&helper.tools, &*helper.capture, stopped).await;
             out.extend(events.into_iter().map(|body| Message::Event { body }));
         }
+        if quit {
+            // On its own task, so that it outlives a host that leaves at once;
+            // not in the middle of someone's input.
+            let helper = helper.clone();
+            tokio::spawn(async move {
+                // Time for the reply to be written first.
+                tokio::time::sleep(QUIT_AFTER).await;
+                let _turn = helper.tools.turn.lock().await;
+                (helper.quit)();
+            });
+        }
         for message in out {
             let Ok(frame) = encode(&message) else {
                 return;
@@ -305,11 +321,6 @@ async fn handle<D: Desktop, A: Approver + 'static>(
             if write.write_all(&frame).await.is_err() {
                 return;
             }
-        }
-        if quit {
-            // Not in the middle of someone's input.
-            let _turn = helper.tools.turn.lock().await;
-            (helper.quit)();
         }
         if close {
             return;
@@ -437,6 +448,9 @@ mod tests {
         /// Inputs that were finished and handed the screen back.
         settled: usize,
         activated: Vec<i32>,
+        /// How often the windows were listed.
+        listed: usize,
+        minimized: bool,
         /// The name LaunchServices gives differs from the running app's.
         renamed_on_disk: bool,
     }
@@ -454,6 +468,7 @@ mod tests {
 
     impl Desktop for FakeDesktop {
         async fn windows(&self) -> Result<Vec<Window>, ErrorCode> {
+            self.2.lock().unwrap().listed += 1;
             Ok(self.0.lock().unwrap().clone())
         }
         async fn observe(
@@ -527,6 +542,9 @@ mod tests {
         }
         async fn may_hold_password(&self, _window: &Window) -> bool {
             self.2.lock().unwrap().secure
+        }
+        async fn minimized(&self, _pid: i32, _window_id: u32) -> bool {
+            self.2.lock().unwrap().minimized
         }
         fn activate(&self, pid: i32) {
             self.2.lock().unwrap().activated.push(pid);
@@ -609,6 +627,7 @@ mod tests {
     struct Camera {
         sink: Arc<Mutex<Option<FrameSink>>>,
         dropped: Arc<AtomicUsize>,
+        started: Arc<AtomicUsize>,
     }
 
     struct Rolling(Arc<AtomicUsize>);
@@ -626,18 +645,23 @@ mod tests {
             sink: FrameSink,
         ) -> Result<Box<dyn Send + Sync>, ErrorCode> {
             *self.sink.lock().unwrap() = Some(sink);
+            self.started.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Rolling(self.dropped.clone())))
         }
     }
 
     impl Camera {
         fn show(&self, seq: u64) {
+            self.show_sized(seq, 4);
+        }
+
+        fn show_sized(&self, seq: u64, bytes: usize) {
             let frame = Frame {
                 window_id: 1,
                 seq,
                 width: 100,
                 height: 50,
-                jpeg_base64: "AAAA".into(),
+                jpeg_base64: "A".repeat(bytes),
             };
             if let Some(sink) = self.sink.lock().unwrap().as_ref() {
                 let _ = sink.send(Some(Latest::Frame(frame)));
@@ -1270,6 +1294,105 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("did not quit");
+    }
+
+    /// Waits for something the daemon does on its own.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("never {what}");
+    }
+
+    /// An agent in the middle of a click, which holds the desktop for a while.
+    async fn clicking(d: &Daemon, mut agent: Client) -> tokio::task::JoinHandle<Reply> {
+        d.hands.lock().unwrap().slow = true;
+        let click = tokio::spawn(async move { agent.tool("computer_click", CLICK).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        click
+    }
+
+    #[tokio::test]
+    async fn a_stalled_host_is_not_followed_by_a_burst_of_listings() {
+        let (d, mut host, _agent) = watching("burst").await;
+        watch(&mut host, 1).await;
+        // Far more than the socket holds, so the write waits for the host.
+        d.camera.show_sized(1, 4 * 1024 * 1024);
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let before = d.hands.lock().unwrap().listed;
+        host.event(is_frame).await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let listed = d.hands.lock().unwrap().listed - before;
+        assert!(listed < 20, "{listed} listings after the stall");
+    }
+
+    #[tokio::test]
+    async fn a_resized_window_is_captured_again() {
+        let (d, mut host, _agent) = watching("resized").await;
+        watch(&mut host, 1).await;
+        d.windows.lock().unwrap()[0].size = (60, 90);
+        until("restarted", || d.camera.started.load(Ordering::SeqCst) == 2).await;
+        assert_eq!(d.camera.dropped.load(Ordering::SeqCst), 1);
+        d.camera.show(1);
+        host.event(is_frame).await;
+    }
+
+    #[tokio::test]
+    async fn a_minimized_window_says_so_and_comes_back() {
+        let (d, mut host, _agent) = watching("minimized").await;
+        watch(&mut host, 1).await;
+        d.hands.lock().unwrap().minimized = true;
+        let said = host.event(is_no_frames).await;
+        assert_eq!(
+            said,
+            Event::NoFrames {
+                window_id: 1,
+                reason: NoFrames::Minimized
+            }
+        );
+        assert_eq!(d.camera.dropped.load(Ordering::SeqCst), 1);
+        d.hands.lock().unwrap().minimized = false;
+        until("restarted", || d.camera.started.load(Ordering::SeqCst) == 2).await;
+        d.camera.show(1);
+        host.event(is_frame).await;
+    }
+
+    #[tokio::test]
+    async fn a_window_watched_while_minimized_says_so() {
+        let (d, mut host, _agent) = watching("watched-minimized").await;
+        d.hands.lock().unwrap().minimized = true;
+        watch(&mut host, 1).await;
+        let said = host.event(is_no_frames).await;
+        assert!(matches!(
+            said,
+            Event::NoFrames {
+                reason: NoFrames::Minimized,
+                ..
+            }
+        ));
+        assert_eq!(d.camera.started.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn watching_during_a_long_action_starts_at_once() {
+        let (d, mut host, agent) = watching("busy").await;
+        let click = clicking(&d, agent).await;
+        watch(&mut host, 1).await;
+        assert_eq!(d.camera.started.load(Ordering::SeqCst), 1);
+        click.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quit_is_not_lost_when_the_host_leaves_first() {
+        let (d, mut host, agent) = watching("quit-leave").await;
+        let click = clicking(&d, agent).await;
+        assert_eq!(host.call(Request::Quit).await, Reply::Ok);
+        drop(host);
+        until("quit", || d.quits.load(Ordering::SeqCst) == 1).await;
+        click.await.unwrap();
     }
 
     async fn looked(d: &Daemon) -> Client {

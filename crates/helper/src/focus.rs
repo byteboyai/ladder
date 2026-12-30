@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use core_foundation::{
     array::CFArray,
     base::{CFType, CFTypeRef, TCFType},
+    boolean::CFBoolean,
     string::{CFString, CFStringRef},
 };
 use dispatch2::DispatchQueue;
@@ -141,15 +142,32 @@ fn find_window(app: &CFType, window_id: u32) -> Option<CFType> {
     None
 }
 
-fn scan_window(pid: i32, window_id: u32) -> Scan {
+/// The app's accessibility element.
+fn application(pid: i32) -> Option<CFType> {
     // SAFETY: returns an owned element for any pid.
     let raw = unsafe { AXUIElementCreateApplication(pid) };
     if raw.is_null() {
-        return Scan::Unknown;
+        return None;
     }
     let app = unsafe { CFType::wrap_under_create_rule(raw) };
     // Applies to every element of this app; a hung app must not hang us.
     unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
+    Some(app)
+}
+
+/// `false` when the app does not say.
+pub fn is_minimized(pid: i32, window_id: u32) -> bool {
+    application(pid)
+        .and_then(|app| find_window(&app, window_id))
+        .and_then(|window| attribute(&window, "AXMinimized").ok().flatten())
+        .and_then(|value| value.downcast::<CFBoolean>())
+        .is_some_and(bool::from)
+}
+
+fn scan_window(pid: i32, window_id: u32) -> Scan {
+    let Some(app) = application(pid) else {
+        return Scan::Unknown;
+    };
     let Some(window) = find_window(&app, window_id) else {
         return Scan::Unknown;
     };

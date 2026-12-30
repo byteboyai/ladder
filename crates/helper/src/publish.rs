@@ -26,8 +26,15 @@ struct Watched {
     window_id: u32,
     pid: i32,
     app: AppIdentity,
+    /// The size the source was started for.
+    size: (u32, u32),
+    /// `None` while the window is minimized.
+    source: Option<Source>,
+}
+
+struct Source {
     frames: watch::Receiver<Option<Latest>>,
-    _source: Box<dyn Send + Sync>,
+    _capture: Box<dyn Send + Sync>,
 }
 
 #[derive(Default)]
@@ -70,11 +77,9 @@ impl Feed {
             self.status = Some(status);
             events.push(Event::Status(status));
         }
-        // An action under way is not waited for: status must not stall.
-        let listed = match tools.turn.try_lock() {
-            Ok(_turn) => tools.desktop.windows().await.ok(),
-            Err(_) => None,
-        };
+        // Listing only reads, so it does not wait its turn: the host watches
+        // most closely while an action is under way.
+        let listed = tools.desktop.windows().await.ok();
         if let Some(listed) = &listed {
             let windows = approved(tools, listed);
             if self.windows.as_ref() != Some(&windows) {
@@ -86,40 +91,56 @@ impl Feed {
             self.activity = entry.seq;
             events.push(Event::Activity(entry));
         }
-        self.check(tools, listed.as_deref(), &mut events);
+        self.check(tools, listed.as_deref(), &mut events).await;
         if let Some(listed) = &listed {
-            self.start(tools, capture, listed, &mut events);
+            self.start(tools, capture, listed, &mut events).await;
         }
         events
     }
 
-    /// Drops the watched window once it is someone else's or no longer approved.
-    fn check<D: Desktop, A: Approver>(
+    /// Drops the watched window once it is someone else's or no longer
+    /// approved; follows it into the Dock and through changes of size.
+    async fn check<D: Desktop, A: Approver>(
         &mut self,
         tools: &Tools<D, A>,
         listed: Option<&[Window]>,
         events: &mut Vec<Event>,
     ) {
-        let Some(watched) = &self.watched else {
+        let Some(watched) = &mut self.watched else {
             return;
         };
-        let gone = listed.is_some_and(|listed| {
-            !listed.iter().any(|w| {
-                w.window_id == watched.window_id && w.pid == watched.pid && w.app == watched.app
-            })
+        let window_id = watched.window_id;
+        let now = listed.map(|listed| {
+            listed
+                .iter()
+                .find(|w| w.window_id == window_id && w.pid == watched.pid && w.app == watched.app)
         });
-        let reason = if gone {
-            NoFrames::Gone
+        let lost = if matches!(now, Some(None)) {
+            Some(NoFrames::Gone)
         } else if !tools.gate.is_visible(&watched.app) {
-            NoFrames::NotApproved
+            Some(NoFrames::NotApproved)
         } else {
+            None
+        };
+        if let Some(reason) = lost {
+            events.push(no_frames(window_id, reason));
+            self.watched = None;
+            return;
+        }
+        let Some(Some(window)) = now else {
             return;
         };
-        events.push(no_frames(watched.window_id, reason));
-        self.watched = None;
+        if tools.desktop.minimized(watched.pid, window_id).await {
+            if watched.source.take().is_some() {
+                events.push(no_frames(window_id, NoFrames::Minimized));
+            }
+        } else if watched.source.is_none() || watched.size != window.size {
+            // A source keeps the size it was started with, so start another.
+            self.watch(Some(window_id));
+        }
     }
 
-    fn start<D: Desktop, A: Approver>(
+    async fn start<D: Desktop, A: Approver>(
         &mut self,
         tools: &Tools<D, A>,
         capture: &dyn Capture,
@@ -137,26 +158,35 @@ impl Feed {
             events.push(no_frames(window_id, NoFrames::NotApproved));
             return;
         }
-        let (sink, frames) = watch::channel(None);
-        match capture.watch(window_id, sink) {
-            Ok(source) => {
-                self.watched = Some(Watched {
-                    window_id,
-                    pid: window.pid,
-                    app: window.app.clone(),
-                    frames,
-                    _source: source,
-                })
-            }
-            Err(_) => events.push(no_frames(window_id, NoFrames::Failed)),
-        }
+        let source = if tools.desktop.minimized(window.pid, window_id).await {
+            events.push(no_frames(window_id, NoFrames::Minimized));
+            None
+        } else {
+            let (sink, frames) = watch::channel(None);
+            let Ok(guard) = capture.watch(window_id, sink) else {
+                events.push(no_frames(window_id, NoFrames::Failed));
+                return;
+            };
+            Some(Source {
+                frames,
+                _capture: guard,
+            })
+        };
+        self.watched = Some(Watched {
+            window_id,
+            pid: window.pid,
+            app: window.app.clone(),
+            size: window.size,
+            source,
+        });
     }
 
     /// Resolves when the source has something new; never, without a source.
     /// `false` means the source went away.
     pub(crate) async fn changed(feed: &mut Option<Feed>) -> bool {
-        match feed.as_mut().and_then(|f| f.watched.as_mut()) {
-            Some(watched) => watched.frames.changed().await.is_ok(),
+        let watched = feed.as_mut().and_then(|f| f.watched.as_mut());
+        match watched.and_then(|w| w.source.as_mut()) {
+            Some(source) => source.frames.changed().await.is_ok(),
             None => std::future::pending().await,
         }
     }
@@ -169,7 +199,7 @@ impl Feed {
     ) -> Option<Event> {
         let watched = self.watched.as_mut()?;
         let window_id = watched.window_id;
-        let latest = watched.frames.borrow_and_update().clone();
+        let latest = watched.source.as_mut()?.frames.borrow_and_update().clone();
         if !tools.gate.is_visible(&watched.app) {
             self.watched = None;
             return Some(no_frames(window_id, NoFrames::NotApproved));

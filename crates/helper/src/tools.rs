@@ -50,6 +50,8 @@ pub trait Desktop: Send + Sync + 'static {
     fn launch(&self, app: &AppIdentity) -> impl Future<Output = Result<(), ErrorCode>> + Send;
     /// Whether typing into this window could reach a password field.
     fn may_hold_password(&self, window: &Window) -> impl Future<Output = bool> + Send;
+    /// Whether the window is in the Dock, where nothing of it can be captured.
+    fn minimized(&self, pid: i32, window_id: u32) -> impl Future<Output = bool> + Send;
     /// Brings the app to the front, for the user to take over.
     fn activate(&self, pid: i32);
     /// The app in front, to be handed back after input.

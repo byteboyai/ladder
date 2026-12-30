@@ -376,6 +376,12 @@ impl Desktop for CuaDesktop {
             .unwrap_or(true)
     }
 
+    async fn minimized(&self, pid: i32, window_id: u32) -> bool {
+        tokio::task::spawn_blocking(move || focus::is_minimized(pid, window_id))
+            .await
+            .unwrap_or(false)
+    }
+
     fn activate(&self, pid: i32) {
         focus::activate(pid);
     }

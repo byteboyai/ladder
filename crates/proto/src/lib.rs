@@ -77,6 +77,7 @@ pub enum ErrorCode {
     WindowBusy,
     SecureField,
     OutOfBounds,
+    NoSuchApp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

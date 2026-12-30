@@ -1,11 +1,12 @@
 //! The real desktop: the embedded Cua driver plus what it does not tell us.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 
 use cua_driver_sdk::{CuaDriver, ToolResult};
 use ladder_policy::AppIdentity;
 use ladder_proto::{ErrorCode, Image};
-use objc2_app_kit::NSRunningApplication;
+use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSBundle, NSString};
 use serde_json::{Value, json};
 
 use crate::{
@@ -184,6 +185,24 @@ fn parse_state(structured_json: &str) -> Option<Observation> {
     })
 }
 
+/// The app LaunchServices would start for `bundle_id`, under its own id (the
+/// lookup ignores case, and the forbidden list must see the real one).
+fn installed_app(bundle_id: &str) -> Option<AppIdentity> {
+    let url = NSWorkspace::sharedWorkspace()
+        .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))?;
+    let bundle_id = NSBundle::bundleWithURL(&url)?
+        .bundleIdentifier()?
+        .to_string();
+    let path = PathBuf::from(url.path()?.to_string());
+    let signing = ladder_codesign::signing_identity_at(&path).ok()?;
+    let name = path.file_stem()?.to_string_lossy().into_owned();
+    Some(AppIdentity {
+        name,
+        bundle_id: Some(bundle_id),
+        signing,
+    })
+}
+
 /// Who owns a process. `None` (not an app, or unsigned) hides its windows:
 /// an app that cannot be identified cannot be approved.
 fn identify(pid: i32) -> Option<AppIdentity> {
@@ -292,6 +311,36 @@ impl Desktop for CuaDesktop {
             result.structured_json.as_deref(),
             result.is_error,
         ))
+    }
+
+    async fn installed(&self, bundle_id: &str) -> Option<AppIdentity> {
+        let bundle_id = bundle_id.to_owned();
+        // Checking a large app's files takes a while.
+        tokio::task::spawn_blocking(move || installed_app(&bundle_id))
+            .await
+            .ok()?
+    }
+
+    async fn launch(&self, app: &AppIdentity) -> Result<(), ErrorCode> {
+        let front = focus::frontmost_pid();
+        let args = json!({ "bundle_id": app.bundle_id });
+        let result = self.call("launch_app", args).await?;
+        let pid = result
+            .structured_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|said| said["pid"].as_i64());
+        // Some apps come forward a moment after starting.
+        for _ in 0..3 {
+            tokio::time::sleep(SETTLE).await;
+            if let Some(pid) = pid {
+                focus::give_back(front, pid as i32);
+            }
+        }
+        match result.is_error {
+            true => Err(ErrorCode::Driver),
+            false => Ok(()),
+        }
     }
 
     fn focus_is_secure(&self, pid: i32) -> bool {

@@ -41,6 +41,10 @@ pub trait Desktop: Send + Sync + 'static {
         session: &str,
         action: &Action,
     ) -> impl Future<Output = Result<Outcome, ErrorCode>> + Send;
+    /// An installed app by bundle id, if its signature holds up.
+    fn installed(&self, bundle_id: &str) -> impl Future<Output = Option<AppIdentity>> + Send;
+    /// Starts the app without bringing it to the front.
+    fn launch(&self, app: &AppIdentity) -> impl Future<Output = Result<(), ErrorCode>> + Send;
     /// Whether a password field, or secure input, has the keyboard.
     fn focus_is_secure(&self, pid: i32) -> bool;
     /// Fails when the screen cannot be captured right now.
@@ -142,6 +146,7 @@ pub fn failure(code: ErrorCode) -> Failure {
         ErrorCode::WindowBusy => "another agent is operating this window",
         ErrorCode::SecureField => "Ladder never types into password fields",
         ErrorCode::OutOfBounds => "that point is outside the window's screenshot",
+        ErrorCode::NoSuchApp => "no app with that bundle id is installed with a valid signature",
         ErrorCode::Version => "protocol version mismatch",
         ErrorCode::Internal => "bad request",
     };
@@ -155,6 +160,12 @@ impl From<ErrorCode> for Failure {
     fn from(code: ErrorCode) -> Self {
         failure(code)
     }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenArgs {
+    bundle_id: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -221,6 +232,30 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                 // The user may have pressed stop while the capture ran.
                 check_stopped()?;
                 Ok(view)
+            }
+            "computer_open_app" => {
+                let args: OpenArgs = serde_json::from_str(args_json).map_err(|error| Failure {
+                    code: ErrorCode::Internal,
+                    message: format!("bad arguments: {error}"),
+                })?;
+                let app = self
+                    .desktop
+                    .installed(&args.bundle_id)
+                    .await
+                    .ok_or_else(|| failure(ErrorCode::NoSuchApp))?;
+                if !ladder_policy::is_forbidden(&app) {
+                    self.desktop.ready()?;
+                }
+                self.permit(&caller, Access::Operate, &app).await?;
+                let _turn = self.turn.lock().await;
+                // Stop may have been pressed while the user was deciding.
+                check_stopped()?;
+                self.desktop.ready()?;
+                self.desktop.launch(&app).await?;
+                check_stopped()?;
+                let windows = self.desktop.windows().await?;
+                let of_app: Vec<_> = windows.into_iter().filter(|w| w.app == app).collect();
+                Ok(list(&of_app))
             }
             "computer_click" | "computer_type" | "computer_press_key" | "computer_scroll"
             | "computer_drag" => {
@@ -313,26 +348,34 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
         access: Access,
         window: Window,
     ) -> Result<Window, Failure> {
+        self.permit(caller, access, &window.app).await?;
+        // Window ids can be reused while the question was on screen.
+        let now = self.find(window.window_id).await?;
+        if now.app != window.app || now.pid != window.pid {
+            return Err(failure(ErrorCode::NoSuchWindow));
+        }
+        Ok(now)
+    }
+
+    async fn permit(
+        &self,
+        caller: &Caller<'_>,
+        access: Access,
+        app: &AppIdentity,
+    ) -> Result<(), Failure> {
         let verdict = self
             .gate
-            .check(caller.conn, access, &window.app, caller.client, caller.cwd)
+            .check(caller.conn, access, app, caller.client, caller.cwd)
             .await;
         journal::record(&format!(
             "conn={} app={} verdict={verdict:?}",
             caller.conn,
-            claim(window.app.bundle_id.as_deref().unwrap_or("?"))
+            claim(app.bundle_id.as_deref().unwrap_or("?"))
         ));
         match verdict {
             Verdict::Forbidden => Err(failure(ErrorCode::Forbidden)),
             Verdict::Denied => Err(failure(ErrorCode::Denied)),
-            Verdict::Allowed => {
-                // Window ids can be reused while the question was on screen.
-                let now = self.find(window.window_id).await?;
-                if now.app != window.app || now.pid != window.pid {
-                    return Err(failure(ErrorCode::NoSuchWindow));
-                }
-                Ok(now)
-            }
+            Verdict::Allowed => Ok(()),
         }
     }
 }

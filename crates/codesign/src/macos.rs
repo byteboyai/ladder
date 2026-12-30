@@ -4,6 +4,7 @@
 use std::{
     ffi::c_void,
     os::{fd::AsRawFd, unix::net::UnixStream},
+    path::Path,
     ptr,
 };
 
@@ -14,6 +15,7 @@ use core_foundation::{
     dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
     string::{CFString, CFStringRef},
+    url::{CFURL, CFURLRef},
 };
 
 use crate::{PeerError, requirement_for};
@@ -53,6 +55,8 @@ unsafe extern "C" {
         flags: u32,
         out: *mut CFStringRef,
     ) -> OSStatus;
+    fn SecStaticCodeCreateWithPath(path: CFURLRef, flags: u32, code: *mut CFTypeRef) -> OSStatus;
+    fn SecStaticCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> OSStatus;
     fn SecCodeCopyDesignatedRequirement(
         code: CFTypeRef,
         flags: u32,
@@ -192,9 +196,7 @@ pub fn signing_identity_of(pid: i32) -> Result<String, PeerError> {
         SecCodeCopyGuestWithAttributes(ptr::null(), attributes.as_concrete_TypeRef(), 0, out)
     })?;
     let static_code = copy(|out| unsafe { SecCodeCopyStaticCode(code.as_CFTypeRef(), 0, out) })?;
-    let requirement = copy(|out| unsafe {
-        SecCodeCopyDesignatedRequirement(static_code.as_CFTypeRef(), 0, out)
-    })?;
+    let requirement = designated_requirement(&static_code)?;
     let status =
         unsafe { SecCodeCheckValidity(code.as_CFTypeRef(), 0, requirement.as_CFTypeRef()) };
     if status != 0 {
@@ -202,6 +204,33 @@ pub fn signing_identity_of(pid: i32) -> Result<String, PeerError> {
             "process {pid} does not satisfy its own requirement (Security error {status})"
         )));
     }
+    requirement_text(&requirement)
+}
+
+/// The same identity read from an app on disk, before it is launched. Its
+/// files must match their signature and satisfy what it claims to be.
+pub fn signing_identity_at(path: &Path) -> Result<String, PeerError> {
+    let url = CFURL::from_path(path, path.is_dir())
+        .ok_or_else(|| PeerError::Os("not a usable path".into()))?;
+    let static_code =
+        copy(|out| unsafe { SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), 0, out) })?;
+    let requirement = designated_requirement(&static_code)?;
+    let status = unsafe {
+        SecStaticCodeCheckValidity(static_code.as_CFTypeRef(), 0, requirement.as_CFTypeRef())
+    };
+    if status != 0 {
+        return Err(PeerError::Rejected(format!(
+            "the app does not satisfy its own requirement (Security error {status})"
+        )));
+    }
+    requirement_text(&requirement)
+}
+
+fn designated_requirement(static_code: &CFType) -> Result<CFType, PeerError> {
+    copy(|out| unsafe { SecCodeCopyDesignatedRequirement(static_code.as_CFTypeRef(), 0, out) })
+}
+
+fn requirement_text(requirement: &CFType) -> Result<String, PeerError> {
     let mut text: CFStringRef = ptr::null();
     let status = unsafe { SecRequirementCopyString(requirement.as_CFTypeRef(), 0, &mut text) };
     if status != 0 || text.is_null() {

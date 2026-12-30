@@ -289,6 +289,7 @@ mod tests {
         opens_window: bool,
         slow: bool,
         refuses: bool,
+        launched: Vec<String>,
     }
 
     /// What goes wrong during a capture.
@@ -357,6 +358,16 @@ mod tests {
                 true => Outcome::Refused("stale_element_token".into()),
                 false => Outcome::Unverified,
             })
+        }
+        async fn installed(&self, bundle_id: &str) -> Option<AppIdentity> {
+            ["com.a", "com.apple.Terminal"]
+                .contains(&bundle_id)
+                .then(|| window(1, bundle_id).app)
+        }
+        async fn launch(&self, app: &AppIdentity) -> Result<(), ErrorCode> {
+            let mut hands = self.2.lock().unwrap();
+            hands.launched.extend(app.bundle_id.clone());
+            Ok(())
         }
         fn focus_is_secure(&self, _pid: i32) -> bool {
             self.2.lock().unwrap().secure
@@ -978,5 +989,60 @@ mod tests {
         // Which file the process logs to was decided by whoever came first.
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         assert!(!text.contains("hunter2"), "{text}");
+    }
+
+    const OPEN: &str = r#"{"bundle_id":"com.a"}"#;
+
+    fn launched(d: &Daemon) -> Vec<String> {
+        d.hands.lock().unwrap().launched.clone()
+    }
+
+    #[tokio::test]
+    async fn open_app_refuses_forbidden_ids_before_asking() {
+        let d = daemon("open-forbidden", ApprovalChoice::ThisConnection, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let args = r#"{"bundle_id":"com.apple.Terminal"}"#;
+        let reply = client.tool("computer_open_app", args).await;
+        assert_eq!(code(reply), ErrorCode::Forbidden);
+        let args = r#"{"bundle_id":"com.nothing"}"#;
+        let reply = client.tool("computer_open_app", args).await;
+        assert_eq!(code(reply), ErrorCode::NoSuchApp);
+        assert_eq!(d.asked.load(Ordering::SeqCst), 0);
+        assert!(launched(&d).is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_app_asks_to_operate_then_launches() {
+        let d = daemon("open", ApprovalChoice::ThisConnection, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let text = output(client.tool("computer_open_app", OPEN).await).text;
+        assert!(text.contains("com.a window"), "{text}");
+        assert_eq!(launched(&d), ["com.a"]);
+        // The grant covers looking and acting; no second question.
+        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
+        output(client.tool("computer_click", CLICK).await);
+        assert_eq!(d.asked.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn denied_or_stopped_open_app_launches_nothing() {
+        let d = daemon("open-denied", ApprovalChoice::Deny, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let reply = client.tool("computer_open_app", OPEN).await;
+        assert_eq!(code(reply), ErrorCode::Denied);
+        d.menu.set_stopped(true);
+        let reply = client.tool("computer_open_app", OPEN).await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
+        assert!(launched(&d).is_empty());
+    }
+
+    #[tokio::test]
+    async fn open_app_takes_only_a_bundle_id() {
+        let d = daemon("open-args", ApprovalChoice::ThisConnection, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let args = r#"{"bundle_id":"com.a","urls":["file:///etc/passwd"]}"#;
+        let reply = client.tool("computer_open_app", args).await;
+        assert_eq!(code(reply), ErrorCode::Internal);
+        assert!(launched(&d).is_empty());
     }
 }

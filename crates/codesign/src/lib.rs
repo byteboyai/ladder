@@ -28,13 +28,18 @@ pub fn requirement_for(identifier: &str, leaf_sha1: &[u8; 20]) -> String {
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{signing_identity_of, verify_peer};
+pub use macos::{signing_identity_at, signing_identity_of, verify_peer};
 
 #[cfg(not(target_os = "macos"))]
 pub fn verify_peer(
     _stream: &std::os::unix::net::UnixStream,
     _identifier: &str,
 ) -> Result<(), PeerError> {
+    Err(PeerError::Unsupported)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn signing_identity_at(_path: &std::path::Path) -> Result<String, PeerError> {
     Err(PeerError::Unsupported)
 }
 
@@ -75,6 +80,14 @@ mod tests {
     /// A tiny program that sleeps, signed ad hoc with the given requirement.
     #[cfg(target_os = "macos")]
     fn sleeper(name: &str, requirement: Option<&str>) -> std::process::Child {
+        sleeper_at(name, requirement).0
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sleeper_at(
+        name: &str,
+        requirement: Option<&str>,
+    ) -> (std::process::Child, std::path::PathBuf) {
         use std::process::Command;
         let dir = std::env::temp_dir().join(format!("lc-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -93,7 +106,7 @@ mod tests {
             sign.arg(format!("-r=designated => {requirement}"));
         }
         assert!(sign.arg(&binary).output().unwrap().status.success());
-        Command::new(&binary).spawn().unwrap()
+        (Command::new(&binary).spawn().unwrap(), binary)
     }
 
     #[cfg(target_os = "macos")]
@@ -116,6 +129,32 @@ mod tests {
         let identity = signing_identity_of(child.id() as i32);
         child.kill().unwrap();
         child.wait().unwrap();
+        assert!(
+            matches!(identity, Err(PeerError::Rejected(_))),
+            "{identity:?}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn static_and_running_identity_match_for_a_signed_app() {
+        let (mut child, path) = sleeper_at("twice", None);
+        let running = signing_identity_of(child.id() as i32);
+        let on_disk = signing_identity_at(&path);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(running.is_ok(), "{running:?}");
+        assert_eq!(running, on_disk);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn bundle_claiming_another_identity_is_rejected() {
+        let claim = r#"identifier "com.apple.TextEdit" and anchor apple"#;
+        let (mut child, path) = sleeper_at("claims", Some(claim));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let identity = signing_identity_at(&path);
         assert!(
             matches!(identity, Err(PeerError::Rejected(_))),
             "{identity:?}"

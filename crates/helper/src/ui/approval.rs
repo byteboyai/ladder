@@ -38,6 +38,7 @@ const WITH_TERMINAL: &[&str] = &[
     "com.exafunction.windsurf",
     "dev.zed.Zed",
     "com.trae.app",
+    "com.openai.codex",
     "com.google.android.studio",
     "com.apple.dt.Xcode",
 ];

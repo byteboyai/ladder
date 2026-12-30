@@ -20,6 +20,11 @@ scripted MCP client. TextEdit was the target.
 | Screen Recording revoked while running | `Driver` error saying to quit and reopen (see below) |
 | ...after restarting the helper | `PermissionMissing` |
 
+A real agent (`claude -p`, only the two Ladder tools) listed windows, asked
+for TextEdit, was approved in the window and read the document. The
+accessibility tree also carried the app's top-level menu bar titles (not menu
+contents).
+
 ## Synthetic clicks on the approval window
 
 A real mouse click is accepted. Ignored: accessibility press, background
@@ -31,8 +36,7 @@ which needs a process allowed to post events.
 
 - Revocation is not seen by the running process (macOS caches the answer), so it
   is reported as a failed capture, not `PermissionMissing`, until a restart.
-- Step 1 was done with a scripted client, not a real agent, and with Dozer
-  running (the helper does not use it).
+- The real-agent run had Dozer running (the helper does not use it).
 - Not tested: the Controller role (needs a host signed with the same identity),
   the five-minute timeout on the signed build.
 - No `logs/` directory: decisions and errors are lost when the app is started by

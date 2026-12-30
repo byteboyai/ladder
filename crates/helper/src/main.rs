@@ -1,6 +1,7 @@
 mod act;
 mod actions;
 mod desktop;
+mod focus;
 mod journal;
 mod mcp;
 mod paths;

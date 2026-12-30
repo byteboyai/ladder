@@ -334,6 +334,7 @@ mod tests {
             "com.microsoft.VSCode",
             "com.jetbrains.intellij",
             "dev.zed.Zed",
+            "com.openai.codex",
         ] {
             let mut a = ask("c");
             a.app.bundle_id = Some(id.into());

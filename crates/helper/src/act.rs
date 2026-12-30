@@ -223,9 +223,11 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
         let now = self.desktop.windows().await?;
         let of_app = || now.iter().filter(|w| w.pid == window.pid);
         let opened = of_app().any(|w| before.iter().all(|b| b.window_id != w.window_id));
-        // A new window shows that something did happen, whatever was reported.
+        let gone = of_app().all(|w| w.window_id != window.window_id);
+        // A window that came or went shows that something did happen,
+        // whatever was reported.
         let outcome = match outcome {
-            Outcome::Refused(_) if opened => Outcome::Unverified,
+            Outcome::Refused(_) if opened || gone => Outcome::Unverified,
             outcome => outcome,
         };
         let mut head = format!("outcome: {}\n", outcome.name());

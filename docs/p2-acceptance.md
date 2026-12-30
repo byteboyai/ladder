@@ -21,14 +21,19 @@ Run on one Mac against the self-signed build, driven over `ladder mcp`.
 | Found | Fix | Seen working on this Mac |
 |---|---|---|
 | The approval panel took the front | `ead2a45` | yes |
-| A click that opened a modal reported `refused` | new window means `unverified` | not yet |
-| A modal alert could not be observed (`ax_window_unresolved`) | screenshot returned without controls | not yet |
+| A click that opened a modal reported `refused` | new window means `unverified` | yes |
+| A modal alert could not be observed (`ax_window_unresolved`) | screenshot returned without controls | yes |
+| Another run of the same click reported `refused` and "the window is gone" while the alert opened | a vanished window also means `unverified` | not yet, unit test only |
 
 ## Known limits
 
 See "Known limits" in the README: typing into Electron web content, `cmd+a`,
 the first action by position after a pause, in-window Paste, password fields
 that appear mid-piece.
+
+A modal alert whose controls cannot be read is view-only: clicks by position
+are refused by the driver (`background_unavailable`), and keys are refused
+because the window cannot be checked for a password field.
 
 ## Not run
 

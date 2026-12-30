@@ -44,6 +44,8 @@ app; grant it Accessibility and Screen Recording in System Settings.
 - After some minutes without a look, the first action by position can be
   refused (`screenshot_context_missing`). The result carries a new screenshot;
   repeating the action works.
+- A modal alert can be seen but not answered: its controls cannot be read,
+  clicks by position are refused and so are keys. A person has to close it.
 - `cmd+a` did not select all in a background TextEdit. Other shortcuts are run
   as menu items by title and can be refused in localized apps.
 - A Paste button or right-click Paste inside an approved window is not blocked,

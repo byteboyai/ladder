@@ -1009,6 +1009,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_that_took_the_window_away_is_only_unverified() {
+        let d = daemon("refused-closed", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().refuses = true;
+        d.hands.lock().unwrap().closes_window = true;
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.starts_with("outcome: unverified\n"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("window is gone"), "{}", out.text);
+    }
+
+    #[tokio::test]
     async fn new_windows_of_the_app_are_listed_in_the_result() {
         let d = daemon("dialog", ApprovalChoice::ThisConnection, false);
         let mut client = looked(&d).await;

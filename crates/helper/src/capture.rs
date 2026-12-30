@@ -1,13 +1,177 @@
-//! Frames of one window, from ScreenCaptureKit.
+//! Frames of one window, from ScreenCaptureKit. Nothing is written to disk.
 
-use ladder_proto::ErrorCode;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 
-use crate::publish::{Capture, FrameSink};
+use base64::Engine as _;
+use ladder_proto::{ErrorCode, Frame, NoFrames};
+use screencapturekit::{
+    cm::{CMSampleBufferExt, CMSampleBufferSCExt, CMTime, SCFrameStatus},
+    shareable_content::SCShareableContent,
+    stream::{
+        SCStream, configuration::PixelFormat, configuration::SCStreamConfiguration,
+        content_filter::SCContentFilter, delegate_trait::StreamCallbacks,
+        output_type::SCStreamOutputType,
+    },
+};
+
+use crate::publish::{Capture, FrameSink, Latest};
+
+/// The longer side of a frame, at most.
+const LONG_EDGE: u32 = 1600;
+const FRAMES_PER_SECOND: i32 = 10;
+const JPEG_QUALITY: u8 = 70;
+
+/// Shrinks to `long_edge`, keeping the shape; never enlarges.
+pub fn fit(width: u32, height: u32, long_edge: u32) -> (u32, u32) {
+    let longer = width.max(height);
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    if longer <= long_edge {
+        return (width, height);
+    }
+    let scale = |side: u32| (u64::from(side) * u64::from(long_edge) / u64::from(longer)) as u32;
+    (scale(width).max(1), scale(height).max(1))
+}
+
+/// Rows of `bytes_per_row` bytes, the first `width * 4` of each being pixels.
+fn jpeg(bgra: &[u8], width: u32, height: u32, bytes_per_row: usize) -> Option<String> {
+    let row = width as usize * 4;
+    let (wide, high) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
+    if row == 0 || high == 0 || bytes_per_row < row {
+        return None;
+    }
+    let mut pixels = Vec::with_capacity(row * height as usize);
+    for line in bgra.chunks(bytes_per_row).take(height as usize) {
+        pixels.extend_from_slice(line.get(..row)?);
+    }
+    if pixels.len() != row * height as usize {
+        return None;
+    }
+    let mut out = Vec::new();
+    jpeg_encoder::Encoder::new(&mut out, JPEG_QUALITY)
+        .encode(&pixels, wide, high, jpeg_encoder::ColorType::Bgra)
+        .ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(out))
+}
 
 pub struct ScreenCapture;
 
+/// Dropping it ends the stream.
+struct Running(#[allow(dead_code)] mpsc::Sender<()>);
+
 impl Capture for ScreenCapture {
-    fn watch(&self, _window_id: u32, _sink: FrameSink) -> Result<Box<dyn Send + Sync>, ErrorCode> {
-        Err(ErrorCode::Internal)
+    fn watch(&self, window_id: u32, sink: FrameSink) -> Result<Box<dyn Send + Sync>, ErrorCode> {
+        // Setting a stream up blocks, so it gets a thread, which then waits to
+        // be told to stop.
+        let (running, stop) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("capture".into())
+            .spawn(move || match start(window_id, sink.clone()) {
+                Ok(stream) => {
+                    // Ends when the sender is dropped.
+                    let _ = stop.recv();
+                    let _ = stream.stop_capture();
+                }
+                Err(why) => {
+                    let _ = sink.send(Some(Latest::None(why)));
+                }
+            })
+            .map_err(|_| ErrorCode::Internal)?;
+        Ok(Box::new(Running(running)))
+    }
+}
+
+fn start(window_id: u32, sink: FrameSink) -> Result<SCStream, NoFrames> {
+    let content = SCShareableContent::create()
+        .with_on_screen_windows_only(false)
+        .get()
+        .map_err(|_| NoFrames::Failed)?;
+    let window = content
+        .windows()
+        .into_iter()
+        .find(|w| w.window_id() == window_id)
+        .ok_or(NoFrames::Gone)?;
+    let filter = SCContentFilter::create().with_window(&window).build();
+    let scale = f64::from(filter.point_pixel_scale()).max(1.0);
+    let frame = window.frame();
+    let (width, height) = fit(
+        (frame.size.width * scale) as u32,
+        (frame.size.height * scale) as u32,
+        LONG_EDGE,
+    );
+    if width == 0 {
+        return Err(NoFrames::Gone);
+    }
+    let configuration = SCStreamConfiguration::new()
+        .with_width(width)
+        .with_height(height)
+        .with_pixel_format(PixelFormat::BGRA)
+        .with_shows_cursor(false)
+        .with_queue_depth(3)
+        .with_minimum_frame_interval(&CMTime::new(1, FRAMES_PER_SECOND));
+    let failed = sink.clone();
+    let callbacks = StreamCallbacks::new().on_error(move |_| {
+        let _ = failed.send(Some(Latest::None(NoFrames::Failed)));
+    });
+    let mut stream = SCStream::new_with_delegate(&filter, &configuration, callbacks);
+    let count = AtomicU64::new(0);
+    stream.add_output_handler(
+        move |sample: screencapturekit::cm::CMSampleBuffer, _: SCStreamOutputType| {
+            // Idle and blank samples carry nothing new.
+            if !matches!(
+                sample.frame_status(),
+                Some(SCFrameStatus::Complete | SCFrameStatus::Started)
+            ) {
+                return;
+            }
+            let Some(buffer) = sample.image_buffer() else {
+                return;
+            };
+            let Ok(pixels) = buffer.lock_read_only() else {
+                return;
+            };
+            let (width, height) = (pixels.width() as u32, pixels.height() as u32);
+            let Some(jpeg_base64) = jpeg(pixels.as_slice(), width, height, pixels.bytes_per_row())
+            else {
+                return;
+            };
+            let _ = sink.send(Some(Latest::Frame(Frame {
+                window_id,
+                seq: count.fetch_add(1, Ordering::Relaxed) + 1,
+                width,
+                height,
+                jpeg_base64,
+            })));
+        },
+        SCStreamOutputType::Screen,
+    );
+    stream.start_capture().map_err(|_| NoFrames::Failed)?;
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_small_sizes_and_caps_the_long_edge() {
+        assert_eq!(fit(800, 600, 1600), (800, 600));
+        assert_eq!(fit(3200, 1800, 1600), (1600, 900));
+        assert_eq!(fit(1000, 4000, 1600), (400, 1600));
+        assert_eq!(fit(0, 10, 1600), (0, 0));
+    }
+
+    #[test]
+    fn jpeg_skips_the_padding_of_each_row() {
+        // Two rows of two pixels, four bytes of padding after each.
+        let bgra = [128u8; 24];
+        let encoded = jpeg(&bgra, 2, 2, 12).unwrap();
+        assert!(encoded.starts_with("/9j/"), "{encoded}");
+        assert!(jpeg(&bgra, 2, 3, 12).is_none());
+        assert!(jpeg(&bgra, 4, 2, 12).is_none());
     }
 }

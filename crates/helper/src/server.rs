@@ -1191,6 +1191,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_source_that_gives_up_says_why() {
+        let (d, mut host, _agent) = watching("gives-up").await;
+        watch(&mut host, 1).await;
+        let sink = d.camera.sink.lock().unwrap().take().unwrap();
+        sink.send(Some(Latest::None(NoFrames::Gone))).unwrap();
+        drop(sink);
+        let said = host.event(is_no_frames).await;
+        assert!(
+            matches!(
+                said,
+                Event::NoFrames {
+                    reason: NoFrames::Gone,
+                    ..
+                }
+            ),
+            "{said:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_slow_controller_gets_only_the_newest_frame() {
         let (d, mut host, _agent) = watching("slow-host").await;
         watch(&mut host, 1).await;

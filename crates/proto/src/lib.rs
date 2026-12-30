@@ -140,7 +140,7 @@ pub struct WindowInfo {
 }
 
 /// One tool call. Never carries what was typed or seen.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub seq: u64,
     pub at_ms: u64,

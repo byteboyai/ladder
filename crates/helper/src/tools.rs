@@ -3,15 +3,16 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
 use ladder_policy::{Access, AppIdentity, Approver, Gate, Verdict};
-use ladder_proto::{ErrorCode, Image, ToolOutput};
+use ladder_proto::{Activity, ErrorCode, Image, ToolOutput};
 
 use crate::{
     act,
     actions::{self, Action},
+    activity::{self, Log},
     journal,
     tree::{self, Snapshot},
     ui::approval::claim,
@@ -204,6 +205,8 @@ pub struct Tools<D, A: Approver> {
     shown: Mutex<HashMap<(u64, u32), Seen>>,
     /// The connection operating each window.
     operators: Mutex<HashMap<u32, u64>>,
+    /// What was asked of this helper, for the host to show.
+    pub activity: Arc<Log>,
 }
 
 impl<D: Desktop, A: Approver> Tools<D, A> {
@@ -214,16 +217,51 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             turn: Default::default(),
             shown: Default::default(),
             operators: Default::default(),
+            activity: Arc::new(Log::new(activity::KEPT)),
         }
     }
 
-    /// `stopped` is asked again after approval, which can take minutes.
     pub async fn call(
         &self,
         caller: Caller<'_>,
         name: &str,
         args_json: &str,
         stopped: impl Fn() -> bool,
+    ) -> Result<ToolOutput, Failure> {
+        let mut entry = Activity {
+            client: claim(caller.client),
+            tool: claim(name),
+            ..Default::default()
+        };
+        let result = self
+            .dispatch(caller, name, args_json, stopped, &mut entry)
+            .await;
+        // Listing changes nothing and would drown the rest.
+        if name != "computer_list_windows" {
+            entry.outcome = match &result {
+                // An action says how it went on its first line.
+                Ok(output) => output
+                    .text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("outcome: "))
+                    .unwrap_or("ok")
+                    .into(),
+                Err(failure) => format!("{:?}", failure.code),
+            };
+            self.activity.push(entry);
+        }
+        result
+    }
+
+    /// `stopped` is asked again after approval, which can take minutes.
+    async fn dispatch(
+        &self,
+        caller: Caller<'_>,
+        name: &str,
+        args_json: &str,
+        stopped: impl Fn() -> bool,
+        entry: &mut Activity,
     ) -> Result<ToolOutput, Failure> {
         let check_stopped = || match stopped() {
             true => Err(failure(ErrorCode::Stopped)),
@@ -241,7 +279,9 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                         code: ErrorCode::Internal,
                         message: format!("bad arguments: {error}"),
                     })?;
+                entry.window_id = Some(args.window_id);
                 let window = self.find(args.window_id).await?;
+                entry.app = claim(&window.app.name);
                 if !ladder_policy::is_forbidden(&window.app) {
                     self.desktop.ready()?;
                 }
@@ -264,6 +304,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                     .installed(&args.bundle_id)
                     .await
                     .ok_or_else(|| failure(ErrorCode::NoSuchApp))?;
+                entry.app = claim(&app.name);
                 if !ladder_policy::is_forbidden(&app) {
                     self.desktop.ready()?;
                 }
@@ -284,7 +325,8 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                     code: ErrorCode::Internal,
                     message,
                 })?;
-                self.act(caller, call, stopped).await
+                entry.window_id = Some(call.window_id);
+                self.act(caller, call, stopped, entry).await
             }
             other => Err(Failure {
                 code: ErrorCode::Internal,

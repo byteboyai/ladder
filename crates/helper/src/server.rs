@@ -44,6 +44,13 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
     }
 }
 
+impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
+    #[cfg(test)]
+    fn activity(&self) -> Arc<crate::activity::Log> {
+        self.tools.activity.clone()
+    }
+}
+
 impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -493,6 +500,7 @@ mod tests {
         menu: Arc<dyn MenuModel>,
         fault: Arc<Mutex<Fault>>,
         hands: Arc<Mutex<Hands>>,
+        activity: Arc<crate::activity::Log>,
     }
 
     fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
@@ -512,6 +520,7 @@ mod tests {
             if controller { |_| true } else { |_| false },
         );
         let listener = UnixListener::bind(&path).unwrap();
+        let activity = helper.activity();
         let helper = Arc::new(helper);
         let menu = helper.clone();
         tokio::spawn(run(listener, helper));
@@ -522,6 +531,7 @@ mod tests {
             menu,
             fault,
             hands,
+            activity,
         }
     }
 
@@ -838,6 +848,51 @@ mod tests {
             ErrorCode::Forbidden
         );
         output(client.tool("computer_list_windows", "{}").await);
+    }
+
+    #[tokio::test]
+    async fn the_log_records_calls_without_what_was_typed() {
+        let d = daemon("log", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        client
+            .tool("computer_type", r#"{"window_id":1,"text":"secret-words"}"#)
+            .await;
+        client.tool("computer_observe", r#"{"window_id":2}"#).await;
+        client.tool("computer_list_windows", "{}").await;
+        let entries = d.activity.since(0);
+        assert!(!format!("{entries:?}").contains("secret-words"));
+        let said: Vec<_> = entries
+            .iter()
+            .map(|e| (e.tool.as_str(), e.outcome.as_str(), e.window_id))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("computer_observe", "ok", Some(1)),
+                ("computer_type", "unverified", Some(1)),
+                ("computer_observe", "Forbidden", Some(2)),
+            ]
+        );
+        assert_eq!(entries[0].client, "test");
+    }
+
+    #[tokio::test]
+    async fn a_click_by_position_records_where() {
+        let d = daemon("log-where", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        // The screenshot is 100 by 50.
+        client
+            .tool("computer_click", r#"{"window_id":1,"x":50,"y":10}"#)
+            .await;
+        client
+            .tool(
+                "computer_click",
+                r#"{"window_id":1,"element":"s0000002a:1"}"#,
+            )
+            .await;
+        let entries = d.activity.since(1);
+        assert_eq!(entries[0].at_permille, Some((500, 200)));
+        assert_eq!(entries[1].at_permille, None);
     }
 
     async fn looked(d: &Daemon) -> Client {

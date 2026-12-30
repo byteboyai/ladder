@@ -1,5 +1,6 @@
 mod act;
 mod actions;
+mod activity;
 mod desktop;
 mod focus;
 mod journal;

@@ -4,12 +4,13 @@
 use std::sync::atomic::Ordering;
 
 use ladder_policy::{Access, Approver};
-use ladder_proto::{ErrorCode, ToolOutput};
+use ladder_proto::{Activity, ErrorCode, ToolOutput};
 
 use crate::{
     actions::{Action, ActionCall, Button, Target},
     journal,
     tools::{Caller, Desktop, Failure, Outcome, Seen, Tools, Window, failure},
+    ui::approval::claim,
 };
 
 /// Text is sent in pieces this long, so that stop takes effect between them.
@@ -75,6 +76,13 @@ fn pieces(text: &str) -> Vec<Action> {
     steps
 }
 
+fn point(target: &Target) -> Option<(u32, u32)> {
+    match target {
+        Target::Point { x, y } => Some((*x, *y)),
+        Target::Element { .. } => None,
+    }
+}
+
 /// Typing and keys go to whatever has the focus, so a targeted one is split:
 /// click there first, then send to the focus.
 fn steps(action: Action) -> Vec<Action> {
@@ -110,6 +118,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
         caller: Caller<'_>,
         call: ActionCall,
         stopped: impl Fn() -> bool,
+        entry: &mut Activity,
     ) -> Result<ToolOutput, Failure> {
         let ActionCall { window_id, action } = call;
         let check_stopped = || match stopped() || caller.gone.load(Ordering::SeqCst) {
@@ -117,6 +126,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             false => Ok(()),
         };
         let window = self.find(window_id).await?;
+        entry.app = claim(&window.app.name);
         if !ladder_policy::is_forbidden(&window.app) {
             // Refuse a request the agent could not have meant before asking.
             self.fit(caller.conn, &window, &action)?;
@@ -143,6 +153,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                 .await;
         }
         self.claim_window(caller.conn, window_id)?;
+        entry.at_permille = self.permille(caller.conn, window_id, &action);
 
         let front = self.desktop.front();
         let mut sent = 0;
@@ -170,6 +181,22 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             .map_err(told)?;
         check_stopped().map_err(told)?;
         Ok(output)
+    }
+
+    /// Where a position given to this action is, in thousandths of the window.
+    fn permille(&self, conn: u64, window_id: u32, action: &Action) -> Option<(u16, u16)> {
+        let (x, y) = match action {
+            Action::Drag { from, .. } => *from,
+            Action::Click { target, .. } => point(target)?,
+            Action::Type { target, .. }
+            | Action::Key { target, .. }
+            | Action::Scroll { target, .. } => point(target.as_ref()?)?,
+        };
+        let shown = self.shown();
+        let snapshot = &shown.get(&(conn, window_id))?.snapshot;
+        let part =
+            |at: u32, of: u32| (u64::from(at) * 1000 / u64::from(of.max(1))).min(1000) as u16;
+        Some((part(x, snapshot.width), part(y, snapshot.height)))
     }
 
     /// Sends the steps in order until one is refused.

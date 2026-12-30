@@ -1,7 +1,10 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use crate::{AppIdentity, is_forbidden};
@@ -92,6 +95,17 @@ pub struct Gate<A: Approver> {
     connections: Mutex<Connections>,
     /// One question per app at a time.
     asking: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
+    /// Confirmation windows open right now.
+    open: AtomicUsize,
+}
+
+/// Counts one open question, also when the caller gives up on it.
+struct Open<'a>(&'a AtomicUsize);
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl<A: Approver> Gate<A> {
@@ -100,6 +114,7 @@ impl<A: Approver> Gate<A> {
             approver,
             connections: Mutex::default(),
             asking: Mutex::default(),
+            open: AtomicUsize::new(0),
         }
     }
 
@@ -119,6 +134,8 @@ impl<A: Approver> Gate<A> {
         if let Some(known) = self.known(conn, access, app) {
             return known;
         }
+        self.open.fetch_add(1, Ordering::SeqCst);
+        let asking = Open(&self.open);
         let choice = self
             .approver
             .ask(ApprovalAsk {
@@ -128,6 +145,7 @@ impl<A: Approver> Gate<A> {
                 claimed_cwd: cwd.map(str::to_owned),
             })
             .await;
+        drop(asking);
         let mut connections = self::lock(&self.connections);
         if connections.dropped.contains(&conn) {
             return Verdict::Denied;
@@ -150,6 +168,20 @@ impl<A: Approver> Gate<A> {
             return Some(Verdict::Denied);
         }
         connections.answers.get(&(conn, app.key()))?.verdict(access)
+    }
+
+    /// Whether some connection still here may look at this app.
+    pub fn is_visible(&self, app: &AppIdentity) -> bool {
+        let key = app.key();
+        !is_forbidden(app)
+            && lock(&self.connections)
+                .answers
+                .iter()
+                .any(|((_, held), answers)| *held == key && answers.view == Some(true))
+    }
+
+    pub fn is_asking(&self) -> bool {
+        self.open.load(Ordering::SeqCst) > 0
     }
 
     pub fn drop_connection(&self, conn: u64) {
@@ -323,6 +355,58 @@ mod tests {
                 .await,
             Verdict::Denied
         );
+    }
+
+    #[tokio::test]
+    async fn visible_only_while_an_approving_connection_lives() {
+        let fake = Fake::new(ApprovalChoice::ThisConnection);
+        let gate = Gate::new(fake.clone());
+        let editor = app("com.a", "s");
+        assert!(!gate.is_visible(&editor));
+        gate.check(1, Access::View, &editor, "c", None).await;
+        assert!(gate.is_visible(&editor));
+        assert!(!gate.is_visible(&app("com.a", "other-signature")));
+        fake.answer(ApprovalChoice::Deny);
+        gate.check(2, Access::View, &app("com.b", "s"), "c", None)
+            .await;
+        assert!(!gate.is_visible(&app("com.b", "s")));
+        gate.drop_connection(1);
+        assert!(!gate.is_visible(&editor));
+    }
+
+    #[tokio::test]
+    async fn asking_while_the_question_is_open() {
+        let fake = Fake::held(ApprovalChoice::ThisConnection);
+        let gate = Arc::new(Gate::new(fake.clone()));
+        assert!(!gate.is_asking());
+        let question = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                    .await
+            }
+        });
+        while fake.asked() == 0 {
+            tokio::task::yield_now().await;
+        }
+        assert!(gate.is_asking());
+        fake.open.add_permits(1);
+        question.await.unwrap();
+        assert!(!gate.is_asking());
+        // A caller that leaves takes its question with it.
+        let left = tokio::spawn({
+            let gate = gate.clone();
+            async move {
+                gate.check(2, Access::View, &app("com.a", "s"), "c", None)
+                    .await
+            }
+        });
+        while fake.asked() == 1 {
+            tokio::task::yield_now().await;
+        }
+        left.abort();
+        let _ = left.await;
+        assert!(!gate.is_asking());
     }
 
     #[tokio::test]

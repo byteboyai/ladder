@@ -103,6 +103,13 @@ pub async fn run<D: Desktop, A: Approver + 'static>(
     }
 }
 
+/// Whether a caller is still there, and whether it is in the middle of input.
+#[derive(Default)]
+struct Presence {
+    gone: AtomicBool,
+    input: tokio::sync::Mutex<()>,
+}
+
 /// Requests are read while the current one is handled, so a caller that goes
 /// away cancels what it asked for, including a pending approval.
 async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Arc<Helper<D, A>>) {
@@ -117,7 +124,15 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
     let (mut read, write) = stream.into_split();
     let conn = helper.connections.fetch_add(1, Ordering::SeqCst);
     let (sender, requests) = mpsc::channel(16);
-    let mut worker = tokio::spawn(handle(requests, write, helper.clone(), conn, trusted_host));
+    let presence = Arc::new(Presence::default());
+    let mut worker = tokio::spawn(handle(
+        requests,
+        write,
+        helper.clone(),
+        conn,
+        trusted_host,
+        presence.clone(),
+    ));
     let reader = async {
         let mut decoder = Decoder::new();
         let mut chunk = [0; 8192];
@@ -139,7 +154,15 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         }
     };
     tokio::select! {
-        () = reader => worker.abort(),
+        () = reader => {
+            presence.gone.store(true, Ordering::SeqCst);
+            // Input under way is finished first: the window stays claimed and
+            // the front app is handed back.
+            let _input = presence.input.lock().await;
+            worker.abort();
+            // Gone for certain before its claims are released.
+            let _ = (&mut worker).await;
+        }
         _ = &mut worker => {}
     }
     helper.tools.drop_connection(conn);
@@ -152,6 +175,7 @@ async fn handle<D: Desktop, A: Approver + 'static>(
     helper: Arc<Helper<D, A>>,
     conn: u64,
     trusted_host: bool,
+    presence: Arc<Presence>,
 ) {
     let mut session: Option<Session> = None;
     while let Some((id, request)) = requests.recv().await {
@@ -192,7 +216,7 @@ async fn handle<D: Desktop, A: Approver + 'static>(
             (None, _) | (Some(_), Request::Hello { .. }) => {
                 (error(failure(ErrorCode::Version)), true)
             }
-            (Some(session), request) => (answer(&helper, session, request).await, false),
+            (Some(session), request) => (answer(&helper, session, &presence, request).await, false),
         };
         let Ok(frame) = encode(&Message::Reply { id, body: reply }) else {
             return;
@@ -206,6 +230,7 @@ async fn handle<D: Desktop, A: Approver + 'static>(
 async fn answer<D: Desktop, A: Approver + 'static>(
     helper: &Helper<D, A>,
     session: &Session,
+    presence: &Presence,
     request: Request,
 ) -> Reply {
     match request {
@@ -214,6 +239,8 @@ async fn answer<D: Desktop, A: Approver + 'static>(
                 conn: session.conn,
                 client: &session.client,
                 cwd: session.cwd.as_deref(),
+                input: &presence.input,
+                gone: &presence.gone,
             };
             let stopped = || helper.stopped.load(Ordering::SeqCst);
             let result = helper.tools.call(caller, &name, &args_json, stopped).await;
@@ -290,6 +317,11 @@ mod tests {
         slow: bool,
         refuses: bool,
         launched: Vec<String>,
+        secure_after_return: bool,
+        /// Inputs that were finished and handed the screen back.
+        settled: usize,
+        /// The name LaunchServices gives differs from the running app's.
+        renamed_on_disk: bool,
     }
 
     /// What goes wrong during a capture.
@@ -344,6 +376,9 @@ mod tests {
             if hands.secure_after_click && matches!(action, Action::Click { .. }) {
                 hands.secure = true;
             }
+            if hands.secure_after_return && matches!(action, Action::Key { .. }) {
+                hands.secure = true;
+            }
             let mut windows = self.0.lock().unwrap();
             if hands.closes_window {
                 windows.retain(|w| w.window_id != window.window_id);
@@ -360,17 +395,27 @@ mod tests {
             })
         }
         async fn installed(&self, bundle_id: &str) -> Option<AppIdentity> {
-            ["com.a", "com.apple.Terminal"]
+            let mut app = ["com.a", "com.apple.Terminal"]
                 .contains(&bundle_id)
-                .then(|| window(1, bundle_id).app)
+                .then(|| window(1, bundle_id).app)?;
+            if self.2.lock().unwrap().renamed_on_disk {
+                app.name = "Another Name".into();
+            }
+            Some(app)
         }
         async fn launch(&self, app: &AppIdentity) -> Result<(), ErrorCode> {
             let mut hands = self.2.lock().unwrap();
             hands.launched.extend(app.bundle_id.clone());
             Ok(())
         }
-        fn focus_is_secure(&self, _pid: i32) -> bool {
+        async fn may_hold_password(&self, _window: &Window) -> bool {
             self.2.lock().unwrap().secure
+        }
+        fn front(&self) -> Option<i32> {
+            None
+        }
+        async fn settle(&self, _front: Option<i32>, _pid: i32) {
+            self.2.lock().unwrap().settled += 1;
         }
         fn ready(&self) -> Result<(), ErrorCode> {
             // The grant looks fine until a capture has failed.
@@ -423,6 +468,7 @@ mod tests {
                 name: bundle_id.into(),
             },
             title: format!("{bundle_id} window"),
+            size: (100, 50),
         }
     }
 
@@ -824,12 +870,10 @@ mod tests {
     async fn element_row_not_shown_to_the_agent_is_refused() {
         let d = daemon("menurow", ApprovalChoice::ThisConnection, false);
         let mut client = looked(&d).await;
-        // Row 3 is in the menu bar; the other token is from an older snapshot.
-        for element in ["s0000002a:3", "s00000001:1"] {
-            let args = format!(r#"{{"window_id":1,"element":"{element}"}}"#);
-            let reply = client.tool("computer_click", &args).await;
-            assert_eq!(code(reply), ErrorCode::NotObserved);
-        }
+        // Row 3 is in the menu bar.
+        let args = r#"{"window_id":1,"element":"s0000002a:3"}"#;
+        let reply = client.tool("computer_click", args).await;
+        assert_eq!(code(reply), ErrorCode::NotObserved);
         assert_eq!(done(&d), []);
     }
 
@@ -1044,5 +1088,112 @@ mod tests {
         let reply = client.tool("computer_open_app", args).await;
         assert_eq!(code(reply), ErrorCode::Internal);
         assert!(launched(&d).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_changed_window_is_refused_with_a_new_look() {
+        let d = daemon("changed", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        let stale = r#"{"window_id":1,"element":"s00000001:1"}"#;
+        let out = output(client.tool("computer_click", stale).await);
+        assert!(
+            out.is_error && out.text.starts_with("outcome: refused\n"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.images.len(), 1);
+        // Resized since the screenshot: the old pixel means something else now.
+        d.windows.lock().unwrap()[0].size = (80, 50);
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(out.is_error && out.text.contains("changed"), "{}", out.text);
+        assert_eq!(done(&d), []);
+        // The new look is what the next action is checked against.
+        output(client.tool("computer_click", CLICK).await);
+        assert_eq!(done(&d).len(), 1);
+    }
+
+    fn typed(d: &Daemon) -> Vec<String> {
+        done(d)
+            .iter()
+            .map(|a| match a {
+                Action::Type { text, .. } => text.clone(),
+                Action::Key { key, .. } => format!("<{key}>"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    const TWO_LINES: &str = r#"{"window_id":1,"text":"ab\ncd"}"#;
+
+    #[tokio::test]
+    async fn a_newline_is_sent_as_return_and_the_window_is_checked_again() {
+        let d = daemon("lines", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        output(client.tool("computer_type", TWO_LINES).await);
+        assert_eq!(typed(&d), ["ab", "<return>", "cd"]);
+        // Return led to a password field.
+        d.hands.lock().unwrap().done.clear();
+        d.hands.lock().unwrap().secure_after_return = true;
+        match client.tool("computer_type", TWO_LINES).await {
+            Reply::Error { code, message } => {
+                assert_eq!(code, ErrorCode::SecureField);
+                assert!(message.contains("already been sent"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(typed(&d), ["ab", "<return>"]);
+    }
+
+    #[tokio::test]
+    async fn long_text_goes_in_pieces_and_stop_halts_it() {
+        let d = daemon("pieces", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        let args = format!(r#"{{"window_id":1,"text":"{}"}}"#, "字".repeat(120));
+        output(client.tool("computer_type", &args).await);
+        let lengths: Vec<_> = typed(&d).iter().map(|t| t.chars().count()).collect();
+        assert_eq!(lengths, [50, 50, 20]);
+        assert_eq!(d.hands.lock().unwrap().settled, 1);
+        d.hands.lock().unwrap().done.clear();
+        d.hands.lock().unwrap().slow = true;
+        let menu = d.menu.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            menu.set_stopped(true);
+        });
+        let reply = client.tool("computer_type", &args).await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
+        assert_eq!(done(&d).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn leaving_mid_action_keeps_the_window_until_the_input_is_done() {
+        let d = daemon("leave", ApprovalChoice::ThisConnection, false);
+        let mut first = looked(&d).await;
+        let mut second = looked(&d).await;
+        d.hands.lock().unwrap().slow = true;
+        let frame = encode(&Message::Request {
+            id: 99,
+            body: Request::Tool {
+                name: "computer_click".into(),
+                args_json: CLICK.into(),
+            },
+        })
+        .unwrap();
+        first.stream.write_all(&frame).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        drop(first);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        output(second.tool("computer_click", CLICK).await);
+        assert_eq!(done(&d).len(), 2, "the first input was cut off");
+        assert_eq!(d.hands.lock().unwrap().settled, 2);
+    }
+
+    #[tokio::test]
+    async fn open_app_lists_windows_even_when_the_names_differ() {
+        let d = daemon("open-name", ApprovalChoice::ThisConnection, false);
+        d.hands.lock().unwrap().renamed_on_disk = true;
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let text = output(client.tool("computer_open_app", OPEN).await).text;
+        assert!(text.contains("com.a window"), "{text}");
     }
 }

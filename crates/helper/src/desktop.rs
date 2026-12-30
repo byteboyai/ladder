@@ -129,10 +129,11 @@ struct RawWindow {
     window_id: u32,
     pid: i32,
     title: String,
+    size: (u32, u32),
 }
 
-/// Ordinary windows only: layer 0, and either visible or titled (a minimized
-/// window). `None` when the list cannot be read.
+/// Ordinary windows (layer 0, visible or titled, so minimized ones too) and
+/// modal dialogs on screen (layer 8). `None` when the list cannot be read.
 fn parse_windows(structured_json: &str) -> Option<Vec<RawWindow>> {
     #[derive(serde::Deserialize)]
     struct List {
@@ -146,17 +147,31 @@ fn parse_windows(structured_json: &str) -> Option<Vec<RawWindow>> {
         title: String,
         layer: i64,
         is_on_screen: bool,
+        #[serde(default)]
+        bounds: Bounds,
+    }
+    #[derive(Default, serde::Deserialize)]
+    struct Bounds {
+        width: f64,
+        height: f64,
     }
     let list: List = serde_json::from_str(structured_json).ok()?;
     let rows = list.windows.into_iter();
     Some(
-        rows.filter(|w| w.layer == 0 && (w.is_on_screen || !w.title.is_empty()))
-            .map(|w| RawWindow {
-                window_id: w.window_id,
-                pid: w.pid,
-                title: w.title,
-            })
-            .collect(),
+        rows.filter(|w| {
+            (w.layer == 0 && (w.is_on_screen || !w.title.is_empty()))
+                || (w.layer == 8 && w.is_on_screen)
+        })
+        .map(|w| RawWindow {
+            window_id: w.window_id,
+            pid: w.pid,
+            title: w.title,
+            size: (
+                w.bounds.width.round() as u32,
+                w.bounds.height.round() as u32,
+            ),
+        })
+        .collect(),
     )
 }
 
@@ -256,6 +271,7 @@ impl Desktop for CuaDesktop {
                     pid: w.pid,
                     app: app.clone()?,
                     title: w.title,
+                    size: w.size,
                 })
             })
             .collect())
@@ -301,12 +317,7 @@ impl Desktop for CuaDesktop {
         action: &Action,
     ) -> Result<Outcome, ErrorCode> {
         let (name, args) = driver_args(window, session, action);
-        let front = focus::frontmost_pid();
-        let result = self.call(name, args).await;
-        // Let the app redraw, and notice if it came to the front meanwhile.
-        tokio::time::sleep(SETTLE).await;
-        focus::give_back(front, window.pid);
-        let result = result?;
+        let result = self.call(name, args).await?;
         Ok(outcome_of(
             result.structured_json.as_deref(),
             result.is_error,
@@ -343,8 +354,20 @@ impl Desktop for CuaDesktop {
         }
     }
 
-    fn focus_is_secure(&self, pid: i32) -> bool {
-        focus::focused_is_secure(pid)
+    async fn may_hold_password(&self, window: &Window) -> bool {
+        let (pid, window_id) = (window.pid, window.window_id);
+        tokio::task::spawn_blocking(move || focus::may_hold_password(pid, window_id))
+            .await
+            .unwrap_or(true)
+    }
+
+    fn front(&self) -> Option<i32> {
+        focus::frontmost_pid()
+    }
+
+    async fn settle(&self, front: Option<i32>, pid: i32) {
+        tokio::time::sleep(SETTLE).await;
+        focus::give_back(front, pid);
     }
 
     fn ready(&self) -> Result<(), ErrorCode> {
@@ -385,6 +408,19 @@ mod tests {
     }
 
     #[test]
+    fn keeps_modal_panels_and_the_size_of_each_window() {
+        let json = r#"{"windows":[
+            {"window_id":1,"pid":10,"title":"Save","layer":8,"is_on_screen":true,
+             "bounds":{"x":1,"y":2,"width":300.0,"height":200.5}},
+            {"window_id":2,"pid":10,"title":"Old","layer":8,"is_on_screen":false,
+             "bounds":{"x":0,"y":0,"width":1,"height":1}}
+        ]}"#;
+        let windows = parse_windows(json).unwrap();
+        assert_eq!(windows.len(), 1);
+        assert_eq!((windows[0].window_id, windows[0].size), (1, (300, 201)));
+    }
+
+    #[test]
     fn unreadable_list_is_an_error_not_an_empty_desktop() {
         assert_eq!(parse_windows("{}"), None);
         assert_eq!(parse_windows("nonsense"), None);
@@ -400,6 +436,7 @@ mod tests {
                 name: "A".into(),
             },
             title: "t".into(),
+            size: (1, 1),
         }
     }
 

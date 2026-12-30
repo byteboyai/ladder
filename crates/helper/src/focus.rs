@@ -1,15 +1,24 @@
-//! Two things the driver does not answer: is a password field focused, and
+//! Two things the driver does not answer: could a window take a password, and
 //! which app is in front.
 
+use std::time::{Duration, Instant};
+
 use core_foundation::{
+    array::CFArray,
     base::{CFType, CFTypeRef, TCFType},
     string::{CFString, CFStringRef},
 };
+use dispatch2::DispatchQueue;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 
 const AX_SUCCESS: i32 = 0;
 const AX_NO_VALUE: i32 = -25212;
 const AX_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+
+/// A window with more controls than this cannot be vouched for.
+const MAX_NODES: usize = 10_000;
+const MAX_SCAN: Duration = Duration::from_secs(2);
+const AX_TIMEOUT_SECONDS: f32 = 0.5;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
@@ -19,6 +28,9 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
+    /// Private, and what the driver itself uses to match windows.
+    fn _AXUIElementGetWindow(element: CFTypeRef, window_id: *mut u32) -> i32;
 }
 
 #[link(name = "Carbon", kind = "framework")]
@@ -26,28 +38,49 @@ unsafe extern "C" {
     fn IsSecureEventInputEnabled() -> u8;
 }
 
-/// What the app says about its focus.
 #[derive(Debug, PartialEq, Eq)]
-enum Focus {
-    Nothing,
-    Field {
-        subrole: Option<String>,
-    },
-    /// The app did not answer.
+pub enum Scan {
+    Clean,
+    Secure,
+    /// Not all of the window could be looked at.
     Unknown,
 }
 
-fn is_secure(secure_input: bool, focus: &Focus) -> bool {
-    secure_input
-        || match focus {
-            Focus::Nothing => false,
-            Focus::Field { subrole } => subrole.as_deref() == Some("AXSecureTextField"),
-            // Not knowing is not permission.
-            Focus::Unknown => true,
+/// Looks through a window for a password field. `None` from either question
+/// means the app did not answer.
+fn scan<N>(
+    root: N,
+    budget: usize,
+    children: impl Fn(&N) -> Option<Vec<N>>,
+    secure: impl Fn(&N) -> Option<bool>,
+) -> Scan {
+    let started = Instant::now();
+    let mut pending = vec![root];
+    let mut seen = 0;
+    let mut complete = true;
+    while let Some(node) = pending.pop() {
+        seen += 1;
+        if seen > budget || started.elapsed() > MAX_SCAN {
+            return Scan::Unknown;
         }
+        match secure(&node) {
+            Some(true) => return Scan::Secure,
+            Some(false) => {}
+            None => complete = false,
+        }
+        match children(&node) {
+            Some(more) => pending.extend(more),
+            None => complete = false,
+        }
+    }
+    match complete {
+        true => Scan::Clean,
+        false => Scan::Unknown,
+    }
 }
 
-fn attribute(element: &CFType, name: &'static str) -> Result<CFType, i32> {
+/// `Ok(None)` when the element has no such attribute.
+fn attribute(element: &CFType, name: &'static str) -> Result<Option<CFType>, i32> {
     let name = CFString::from_static_string(name);
     let mut value: CFTypeRef = std::ptr::null();
     // SAFETY: a live element and attribute name; `value` is ours on success.
@@ -59,38 +92,87 @@ fn attribute(element: &CFType, name: &'static str) -> Result<CFType, i32> {
         )
     };
     match status {
-        AX_SUCCESS if !value.is_null() => Ok(unsafe { CFType::wrap_under_create_rule(value) }),
-        AX_SUCCESS => Err(AX_NO_VALUE),
+        AX_SUCCESS if !value.is_null() => {
+            Ok(Some(unsafe { CFType::wrap_under_create_rule(value) }))
+        }
+        AX_SUCCESS | AX_NO_VALUE | AX_ATTRIBUTE_UNSUPPORTED => Ok(None),
         status => Err(status),
     }
 }
 
-fn focus_of(pid: i32) -> Focus {
+fn elements(element: &CFType, name: &'static str) -> Option<Vec<CFType>> {
+    let Some(value) = attribute(element, name).ok()? else {
+        return Some(Vec::new());
+    };
+    value.instance_of::<CFArray>().then(|| {
+        // SAFETY: checked to be an array; its items are elements.
+        let array: CFArray<CFType> =
+            unsafe { CFArray::wrap_under_get_rule(value.as_CFTypeRef().cast()) };
+        array.iter().map(|item| item.clone()).collect()
+    })
+}
+
+fn string(element: &CFType, name: &'static str) -> Option<Option<String>> {
+    let value = attribute(element, name).ok()?;
+    Some(value.and_then(|v| v.downcast::<CFString>().map(|s| s.to_string())))
+}
+
+fn is_window(element: &CFType, window_id: u32) -> bool {
+    let mut id = 0;
+    // SAFETY: a live element and a place for the id.
+    let status = unsafe { _AXUIElementGetWindow(element.as_CFTypeRef(), &mut id) };
+    status == AX_SUCCESS && id == window_id
+}
+
+/// The window itself, or a sheet or dialog hanging off one of the app's windows.
+fn find_window(app: &CFType, window_id: u32) -> Option<CFType> {
+    let mut pending = elements(app, "AXWindows")?;
+    pending.extend(elements(app, "AXChildren")?);
+    let mut looked = 0;
+    while let Some(element) = pending.pop() {
+        if is_window(&element, window_id) {
+            return Some(element);
+        }
+        looked += 1;
+        if looked < 200 && string(&element, "AXRole")?.as_deref() == Some("AXWindow") {
+            pending.extend(elements(&element, "AXChildren")?);
+        }
+    }
+    None
+}
+
+fn scan_window(pid: i32, window_id: u32) -> Scan {
     // SAFETY: returns an owned element for any pid.
     let raw = unsafe { AXUIElementCreateApplication(pid) };
     if raw.is_null() {
-        return Focus::Unknown;
+        return Scan::Unknown;
     }
     let app = unsafe { CFType::wrap_under_create_rule(raw) };
-    let field = match attribute(&app, "AXFocusedUIElement") {
-        Ok(field) => field,
-        Err(AX_NO_VALUE) => return Focus::Nothing,
-        Err(_) => return Focus::Unknown,
+    // Applies to every element of this app; a hung app must not hang us.
+    unsafe { AXUIElementSetMessagingTimeout(app.as_CFTypeRef(), AX_TIMEOUT_SECONDS) };
+    let Some(window) = find_window(&app, window_id) else {
+        return Scan::Unknown;
     };
-    match attribute(&field, "AXSubrole") {
-        Ok(value) => Focus::Field {
-            subrole: value.downcast::<CFString>().map(|s| s.to_string()),
-        },
-        Err(AX_NO_VALUE | AX_ATTRIBUTE_UNSUPPORTED) => Focus::Field { subrole: None },
-        Err(_) => Focus::Unknown,
-    }
+    scan(
+        window,
+        MAX_NODES,
+        |element| elements(element, "AXChildren"),
+        |element| string(element, "AXSubrole").map(|s| s.as_deref() == Some("AXSecureTextField")),
+    )
 }
 
-/// Whether what is typed into `pid` now could be a password.
-pub fn focused_is_secure(pid: i32) -> bool {
-    // SAFETY: a plain query.
-    let secure_input = unsafe { IsSecureEventInputEnabled() } != 0;
-    is_secure(secure_input, &focus_of(pid))
+/// Whether what is typed into this window could be a password: it has a secure
+/// field, secure input is on, or it cannot be checked. Which field has the
+/// focus is not asked, because the driver moves it as it types. Blocks; not for
+/// the main thread.
+pub fn may_hold_password(pid: i32, window_id: u32) -> bool {
+    let mut secure_input = true;
+    // Carbon's flag is only to be read on the main thread.
+    DispatchQueue::main().exec_sync(|| {
+        // SAFETY: a plain query.
+        secure_input = unsafe { IsSecureEventInputEnabled() } != 0;
+    });
+    secure_input || scan_window(pid, window_id) != Scan::Clean
 }
 
 pub fn frontmost_pid() -> Option<i32> {
@@ -118,17 +200,38 @@ pub fn give_back(before: Option<i32>, target: i32) {
 mod tests {
     use super::*;
 
+    /// Nodes are (subrole is secure, children); `None` is an app that fails to
+    /// answer.
+    #[derive(Clone)]
+    struct Node(Option<bool>, Option<Vec<Node>>);
+
+    fn leaf(secure: bool) -> Node {
+        Node(Some(secure), Some(Vec::new()))
+    }
+
+    fn inside(children: Vec<Node>) -> Node {
+        Node(Some(false), Some(children))
+    }
+
+    fn scanned(root: Node, budget: usize) -> Scan {
+        scan(root, budget, |n| n.1.clone(), |n| n.0)
+    }
+
     #[test]
-    fn secure_fields_secure_input_and_silence_all_block_typing() {
-        let field = |subrole: Option<&str>| Focus::Field {
-            subrole: subrole.map(str::to_owned),
-        };
-        assert!(is_secure(false, &field(Some("AXSecureTextField"))));
-        assert!(is_secure(true, &field(None)));
-        assert!(is_secure(true, &Focus::Nothing));
-        assert!(is_secure(false, &Focus::Unknown));
-        assert!(!is_secure(false, &field(None)));
-        assert!(!is_secure(false, &field(Some("AXSearchField"))));
-        assert!(!is_secure(false, &Focus::Nothing));
+    fn a_password_field_anywhere_in_the_window_is_found() {
+        let tree = inside(vec![leaf(false), inside(vec![inside(vec![leaf(true)])])]);
+        assert_eq!(scanned(tree, 100), Scan::Secure);
+        let tree = inside(vec![leaf(false), inside(vec![leaf(false)])]);
+        assert_eq!(scanned(tree, 100), Scan::Clean);
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_checked_in_full_is_not_clean() {
+        let silent_children = inside(vec![Node(Some(false), None)]);
+        assert_eq!(scanned(silent_children, 100), Scan::Unknown);
+        let silent_role = inside(vec![Node(None, Some(Vec::new()))]);
+        assert_eq!(scanned(silent_role, 100), Scan::Unknown);
+        let big = inside(vec![leaf(false); 10]);
+        assert_eq!(scanned(big, 5), Scan::Unknown);
     }
 }

@@ -1,6 +1,8 @@
 //! Doing something in an approved window. Every check sits between the
 //! agent's request and the desktop.
 
+use std::sync::atomic::Ordering;
+
 use ladder_policy::{Access, Approver};
 use ladder_proto::{ErrorCode, ToolOutput};
 
@@ -10,10 +12,22 @@ use crate::{
     tools::{Caller, Desktop, Failure, Outcome, Seen, Tools, Window, failure},
 };
 
+/// Text is sent in pieces this long, so that stop takes effect between them.
+const PIECE_CHARS: usize = 50;
+
+/// How an action stands against what the agent was shown.
+#[derive(Debug, PartialEq, Eq)]
+enum Fit {
+    Good,
+    /// The window is not what was looked at any more.
+    Changed,
+}
+
 /// The points and rows of an action must come from what the agent was shown.
-fn check_against(seen: &Seen, action: &Action) -> Result<(), ErrorCode> {
+fn check_against(seen: &Seen, window: &Window, action: &Action) -> Result<Fit, ErrorCode> {
+    let resized = seen.size != window.size;
     let inside = |(x, y): (u32, u32)| match x < seen.snapshot.width && y < seen.snapshot.height {
-        true => Ok(()),
+        true => Ok(Fit::Good),
         false => Err(ErrorCode::OutOfBounds),
     };
     let target = match action {
@@ -21,46 +35,72 @@ fn check_against(seen: &Seen, action: &Action) -> Result<(), ErrorCode> {
         Action::Type { target, .. }
         | Action::Key { target, .. }
         | Action::Scroll { target, .. } => target.as_ref(),
-        Action::Drag { from, to } => return inside(*from).and(inside(*to)),
+        Action::Drag { from, to } if !resized => return inside(*from).and(inside(*to)),
+        Action::Drag { .. } => return Ok(Fit::Changed),
     };
     match target {
-        None => Ok(()),
+        None => Ok(Fit::Good),
+        Some(Target::Point { .. }) if resized => Ok(Fit::Changed),
         Some(Target::Point { x, y }) => inside((*x, *y)),
         Some(Target::Element { token, row }) => {
             let current = token
                 .split_once(':')
                 .is_some_and(|(snapshot, _)| snapshot == seen.snapshot_id);
-            match current && seen.snapshot.rows.contains(row) {
-                true => Ok(()),
-                false => Err(ErrorCode::NotObserved),
+            match (current, seen.snapshot.rows.contains(row)) {
+                (false, _) => Ok(Fit::Changed),
+                (true, true) => Ok(Fit::Good),
+                (true, false) => Err(ErrorCode::NotObserved),
             }
         }
     }
 }
 
+/// Text as pieces and Return presses, each checked on its own.
+fn pieces(text: &str) -> Vec<Action> {
+    let mut steps = Vec::new();
+    for (number, line) in text.split('\n').enumerate() {
+        if number > 0 {
+            steps.push(Action::Key {
+                target: None,
+                key: "return".into(),
+                modifiers: Vec::new(),
+            });
+        }
+        let characters: Vec<char> = line.chars().collect();
+        steps.extend(characters.chunks(PIECE_CHARS).map(|piece| Action::Type {
+            target: None,
+            text: piece.iter().collect(),
+        }));
+    }
+    steps
+}
+
 /// Typing and keys go to whatever has the focus, so a targeted one is split:
-/// click there, look at the focus, then send it to the focus.
-fn steps(action: Action) -> (Option<Action>, Action) {
+/// click there first, then send to the focus.
+fn steps(action: Action) -> Vec<Action> {
     let click = |target| Action::Click {
         target,
         button: Button::Left,
         count: 1,
     };
     match action {
-        Action::Type { target, text } => (target.map(click), Action::Type { target: None, text }),
+        Action::Type { target, text } => {
+            let first = target.map(click);
+            first.into_iter().chain(pieces(&text)).collect()
+        }
         Action::Key {
             target,
             key,
             modifiers,
-        } => (
-            target.map(click),
-            Action::Key {
+        } => {
+            let key = Action::Key {
                 target: None,
                 key,
                 modifiers,
-            },
-        ),
-        other => (None, other),
+            };
+            target.map(click).into_iter().chain([key]).collect()
+        }
+        other => vec![other],
     }
 }
 
@@ -71,60 +111,104 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
         call: ActionCall,
         stopped: impl Fn() -> bool,
     ) -> Result<ToolOutput, Failure> {
-        let check_stopped = || match stopped() {
+        let ActionCall { window_id, action } = call;
+        let check_stopped = || match stopped() || caller.gone.load(Ordering::SeqCst) {
             true => Err(failure(ErrorCode::Stopped)),
             false => Ok(()),
         };
-        let ActionCall { window_id, action } = call;
         let window = self.find(window_id).await?;
         if !ladder_policy::is_forbidden(&window.app) {
             // Refuse a request the agent could not have meant before asking.
-            self.seen(caller.conn, &window, &action)?;
+            self.fit(caller.conn, &window, &action)?;
             self.desktop.ready()?;
         }
         let window = self.approve(&caller, Access::Operate, window).await?;
         check_stopped()?;
 
         let _turn = self.turn.lock().await;
+        let _input = caller.input.lock().await;
         // Both may have changed while the user was deciding or another acted.
         check_stopped()?;
         self.desktop.ready()?;
-        self.seen(caller.conn, &window, &action)?;
-        self.claim_window(caller.conn, window_id)?;
         let before = self.desktop.windows().await?;
-        if !before.iter().any(|w| same_owner(w, &window)) {
-            return Err(failure(ErrorCode::NoSuchWindow));
+        let window = before
+            .iter()
+            .find(|w| same_owner(w, &window))
+            .cloned()
+            .ok_or_else(|| failure(ErrorCode::NoSuchWindow))?;
+        if self.fit(caller.conn, &window, &action)? == Fit::Changed {
+            let why = "the window changed since you last looked".into();
+            return self
+                .after(&caller, &window, &before, Outcome::Refused(why))
+                .await;
         }
+        self.claim_window(caller.conn, window_id)?;
 
-        let session = session(caller.conn);
-        let (first, action) = steps(action);
-        let types = matches!(action, Action::Type { .. } | Action::Key { .. });
-        let mut outcome = Outcome::Confirmed;
-        if let Some(click) = first {
-            outcome = self.desktop.perform(&window, &session, &click).await?;
+        let front = self.desktop.front();
+        let mut sent = 0;
+        let done = self
+            .send(&caller, &window, steps(action), &check_stopped, &mut sent)
+            .await;
+        if sent > 0 {
+            self.desktop.settle(front, window.pid).await;
         }
-        if !matches!(outcome, Outcome::Refused(_)) {
-            check_stopped()?;
-            if types && self.desktop.focus_is_secure(window.pid) {
-                return Err(failure(ErrorCode::SecureField));
+        // Saying nothing would invite doing it all again.
+        let told = |mut failure: Failure| {
+            if sent > 0 {
+                failure
+                    .message
+                    .push_str("; some input had already been sent, so look before repeating it");
             }
-            outcome = self.desktop.perform(&window, &session, &action).await?;
-        }
+            failure
+        };
+        let outcome = done.map_err(told)?;
         journal::record(&format!("conn={} action {}", caller.conn, outcome.name()));
-        check_stopped()?;
-        let output = self.after(&caller, &window, &before, outcome).await?;
-        check_stopped()?;
+        check_stopped().map_err(told)?;
+        let output = self
+            .after(&caller, &window, &before, outcome)
+            .await
+            .map_err(told)?;
+        check_stopped().map_err(told)?;
         Ok(output)
     }
 
+    /// Sends the steps in order until one is refused.
+    async fn send(
+        &self,
+        caller: &Caller<'_>,
+        window: &Window,
+        steps: Vec<Action>,
+        check_stopped: &impl Fn() -> Result<(), Failure>,
+        sent: &mut u32,
+    ) -> Result<Outcome, Failure> {
+        let session = session(caller.conn);
+        let mut outcome = Outcome::Confirmed;
+        for step in steps {
+            check_stopped()?;
+            if matches!(step, Action::Type { .. } | Action::Key { .. })
+                && self.desktop.may_hold_password(window).await
+            {
+                return Err(failure(ErrorCode::SecureField));
+            }
+            let came = self.desktop.perform(window, &session, &step).await?;
+            match came {
+                Outcome::Refused(_) => return Ok(came),
+                Outcome::Unverified => outcome = came,
+                Outcome::Confirmed => {}
+            }
+            *sent += 1;
+        }
+        Ok(outcome)
+    }
+
     /// What this connection was last shown of the window, if the action fits it.
-    fn seen(&self, conn: u64, window: &Window, action: &Action) -> Result<(), Failure> {
+    fn fit(&self, conn: u64, window: &Window, action: &Action) -> Result<Fit, Failure> {
         let seen = self.shown();
         let seen = seen
             .get(&(conn, window.window_id))
             .filter(|s| s.pid == window.pid && s.app == window.app)
             .ok_or_else(|| failure(ErrorCode::NotObserved))?;
-        check_against(seen, action).map_err(failure)
+        check_against(seen, window, action).map_err(failure)
     }
 
     /// The outcome and how things look now.

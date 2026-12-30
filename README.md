@@ -32,8 +32,16 @@ app; grant it Accessibility and Screen Recording in System Settings.
   not asked again. An app with a built-in terminal can then run commands; Finder
   can move and delete files.
 - Only the approved window is acted on. Menu bars are hidden, only a few
-  shortcuts are allowed (none for the clipboard, quitting or closing), and
-  nothing is typed into password fields.
+  shortcuts are allowed (none for the clipboard, quitting or closing).
+- Nothing is typed, and no key pressed, in a window that has a password field,
+  that cannot be checked for one, or while secure input is on anywhere.
+
+## Known limits
+
+- A Paste button or right-click Paste inside an approved window is not blocked,
+  so an agent that may operate an app can reach the clipboard that way.
+- A password field that appears while a piece of text (up to 50 characters) is
+  being sent is only noticed before the next piece.
 - Terminals, password managers, System Settings, Dozer, Digger and the helper
   itself can never be viewed or operated.
 - "Stop all" in the menu bar refuses everything until "resume".

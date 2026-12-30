@@ -11,6 +11,9 @@ const FORBIDDEN: &[&str] = &[
     "com.apple.coreautha",
     "com.apple.LocalAuthentication.UIAgent",
     "com.apple.UserNotificationCenter",
+    "com.apple.coreservices.uiagent",
+    "com.apple.accessibility.universalAccessAuthWarn",
+    "com.apple.CoreLocationAgent",
     // Run arbitrary code.
     "com.apple.ScriptEditor2",
     "com.apple.Automator",
@@ -97,6 +100,17 @@ mod tests {
             "com.apple.dt.Devices",
         ] {
             assert!(!is_forbidden(&app(id, "s")), "{id}");
+        }
+    }
+
+    #[test]
+    fn forbids_the_system_dialogs_that_can_show_up_as_modal_windows() {
+        for id in [
+            "com.apple.coreservices.uiagent",
+            "com.apple.accessibility.universalAccessAuthWarn",
+            "com.apple.CoreLocationAgent",
+        ] {
+            assert!(is_forbidden(&app(id, "s")), "{id}");
         }
     }
 }

@@ -197,14 +197,18 @@ pub fn parse(tool: &str, args_json: &str) -> Result<ActionCall, String> {
             if a.text.is_empty() || a.text.chars().count() > MAX_TEXT_CHARS {
                 return Err(format!("text must be 1 to {MAX_TEXT_CHARS} characters"));
             }
+            // A tab or other control character would act as a key press,
+            // past the checks made before typing.
+            let text = a.text.replace("\r\n", "\n");
+            if text.chars().any(|c| c.is_control() && c != '\n') {
+                return Err(
+                    "text may contain newlines but no other control characters; \
+                            use computer_press_key"
+                        .into(),
+                );
+            }
             let target = target(a.element, a.x, a.y)?;
-            (
-                a.window_id,
-                Action::Type {
-                    target,
-                    text: a.text,
-                },
-            )
+            (a.window_id, Action::Type { target, text })
         }
         "computer_press_key" => {
             let a: KeyArgs = read(args_json)?;
@@ -367,5 +371,20 @@ mod tests {
             }
         );
         assert!(parse("computer_drag", r#"{"window_id":1,"from_x":1,"from_y":2}"#).is_err());
+    }
+
+    #[test]
+    fn text_may_have_newlines_but_no_other_control_characters() {
+        let typed = |text: &str| {
+            let args = serde_json::json!({"window_id": 1, "text": text}).to_string();
+            parse("computer_type", &args)
+        };
+        for text in ["a\tb", "a\u{7f}", "a\u{1b}b", "a\rb"] {
+            assert!(typed(text).is_err(), "{text:?}");
+        }
+        match typed("a\r\nb").unwrap().action {
+            Action::Type { text, .. } => assert_eq!(text, "a\nb"),
+            other => panic!("{other:?}"),
+        }
     }
 }

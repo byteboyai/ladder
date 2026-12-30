@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     future::Future,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
 use ladder_policy::{Access, AppIdentity, Approver, Gate, Verdict};
@@ -23,6 +23,8 @@ pub struct Window {
     pub pid: i32,
     pub app: AppIdentity,
     pub title: String,
+    /// In points.
+    pub size: (u32, u32),
 }
 
 pub trait Desktop: Send + Sync + 'static {
@@ -45,8 +47,12 @@ pub trait Desktop: Send + Sync + 'static {
     fn installed(&self, bundle_id: &str) -> impl Future<Output = Option<AppIdentity>> + Send;
     /// Starts the app without bringing it to the front.
     fn launch(&self, app: &AppIdentity) -> impl Future<Output = Result<(), ErrorCode>> + Send;
-    /// Whether a password field, or secure input, has the keyboard.
-    fn focus_is_secure(&self, pid: i32) -> bool;
+    /// Whether typing into this window could reach a password field.
+    fn may_hold_password(&self, window: &Window) -> impl Future<Output = bool> + Send;
+    /// The app in front, to be handed back after input.
+    fn front(&self) -> Option<i32>;
+    /// Lets the app react, then puts `front` back if `pid` took its place.
+    fn settle(&self, front: Option<i32>, pid: i32) -> impl Future<Output = ()> + Send;
     /// Fails when the screen cannot be captured right now.
     fn ready(&self) -> Result<(), ErrorCode>;
     /// `(accessibility, screen_recording)`.
@@ -77,6 +83,8 @@ pub(crate) struct Seen {
     pub app: AppIdentity,
     pub snapshot_id: String,
     pub snapshot: Snapshot,
+    /// The window's, when it was looked at.
+    pub size: (u32, u32),
 }
 
 /// One look at a window, as the driver reports it.
@@ -120,6 +128,9 @@ pub struct Caller<'a> {
     pub conn: u64,
     pub client: &'a str,
     pub cwd: Option<&'a str>,
+    /// Held while input is being sent, so that leaving does not cut it off.
+    pub input: &'a tokio::sync::Mutex<()>,
+    pub gone: &'a AtomicBool,
 }
 
 pub struct Failure {
@@ -144,7 +155,10 @@ pub fn failure(code: ErrorCode) -> Failure {
             "call computer_observe on this window first, and use what it returns"
         }
         ErrorCode::WindowBusy => "another agent is operating this window",
-        ErrorCode::SecureField => "Ladder never types into password fields",
+        ErrorCode::SecureField => {
+            "not typed: this window has a password field or cannot be checked for one, or \
+             secure input is on; Ladder never types where a password could go"
+        }
         ErrorCode::OutOfBounds => "that point is outside the window's screenshot",
         ErrorCode::NoSuchApp => "no app with that bundle id is installed with a valid signature",
         ErrorCode::Version => "protocol version mismatch",
@@ -304,6 +318,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             app: window.app.clone(),
             snapshot_id,
             snapshot,
+            size: window.size,
         };
         self.shown().insert((conn, window.window_id), seen);
         Ok(output)

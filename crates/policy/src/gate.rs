@@ -14,8 +14,50 @@ pub enum ApprovalChoice {
     NoAnswer,
 }
 
+/// What is being asked for. Operating includes viewing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    View,
+    Operate,
+}
+
+/// The user's answers about one app on one connection; `None` is not asked yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct Answers {
+    view: Option<bool>,
+    operate: Option<bool>,
+}
+
+impl Answers {
+    fn verdict(self, access: Access) -> Option<Verdict> {
+        let answer = match access {
+            Access::View => self.view,
+            // Whoever may not look may certainly not act.
+            Access::Operate if self.view == Some(false) => self.view,
+            Access::Operate => self.operate,
+        };
+        answer.map(|yes| match yes {
+            true => Verdict::Allowed,
+            false => Verdict::Denied,
+        })
+    }
+
+    fn record(&mut self, access: Access, yes: bool) {
+        match access {
+            Access::View => self.view = Some(yes),
+            Access::Operate => {
+                self.operate = Some(yes);
+                if yes {
+                    self.view = Some(true);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalAsk {
+    pub access: Access,
     pub app: AppIdentity,
     /// Self-reported by the caller, shown as a claim.
     pub claimed_client: String,
@@ -38,7 +80,7 @@ type Key = (Option<String>, String);
 #[derive(Default)]
 struct Connections {
     /// What this connection was told, until it goes away.
-    answers: HashMap<(u64, Key), Verdict>,
+    answers: HashMap<(u64, Key), Answers>,
     /// Ids are never reused, so a dropped one stays dropped.
     dropped: HashSet<u64>,
 }
@@ -64,6 +106,7 @@ impl<A: Approver> Gate<A> {
     pub async fn check(
         &self,
         conn: u64,
+        access: Access,
         app: &AppIdentity,
         client: &str,
         cwd: Option<&str>,
@@ -73,12 +116,13 @@ impl<A: Approver> Gate<A> {
         }
         let lock = lock(&self.asking).entry(app.key()).or_default().clone();
         let _turn = lock.lock().await;
-        if let Some(known) = self.known(conn, app) {
+        if let Some(known) = self.known(conn, access, app) {
             return known;
         }
         let choice = self
             .approver
             .ask(ApprovalAsk {
+                access,
                 app: app.clone(),
                 claimed_client: client.to_owned(),
                 claimed_cwd: cwd.map(str::to_owned),
@@ -88,22 +132,24 @@ impl<A: Approver> Gate<A> {
         if connections.dropped.contains(&conn) {
             return Verdict::Denied;
         }
-        let verdict = match choice {
-            ApprovalChoice::ThisConnection => Verdict::Allowed,
-            ApprovalChoice::Deny | ApprovalChoice::NoAnswer => Verdict::Denied,
-        };
+        let allowed = choice == ApprovalChoice::ThisConnection;
         if choice != ApprovalChoice::NoAnswer {
-            connections.answers.insert((conn, app.key()), verdict);
+            let key = (conn, app.key());
+            let answers = connections.answers.entry(key).or_default();
+            answers.record(access, allowed);
         }
-        verdict
+        match allowed {
+            true => Verdict::Allowed,
+            false => Verdict::Denied,
+        }
     }
 
-    fn known(&self, conn: u64, app: &AppIdentity) -> Option<Verdict> {
+    fn known(&self, conn: u64, access: Access, app: &AppIdentity) -> Option<Verdict> {
         let connections = lock(&self.connections);
         if connections.dropped.contains(&conn) {
             return Some(Verdict::Denied);
         }
-        connections.answers.get(&(conn, app.key())).copied()
+        connections.answers.get(&(conn, app.key()))?.verdict(access)
     }
 
     pub fn drop_connection(&self, conn: u64) {
@@ -127,7 +173,8 @@ mod tests {
     /// Answers `choice`, after `open` gets a permit; counts how often it was asked.
     #[derive(Clone)]
     struct Fake {
-        choice: ApprovalChoice,
+        choice: Arc<Mutex<ApprovalChoice>>,
+        seen: Arc<Mutex<Vec<Access>>>,
         asked: Arc<AtomicUsize>,
         open: Arc<Semaphore>,
     }
@@ -135,7 +182,8 @@ mod tests {
     impl Fake {
         fn new(choice: ApprovalChoice) -> Self {
             Self {
-                choice,
+                choice: Arc::new(Mutex::new(choice)),
+                seen: Arc::default(),
                 asked: Arc::default(),
                 open: Arc::new(Semaphore::new(1000)),
             }
@@ -146,16 +194,20 @@ mod tests {
                 ..Self::new(choice)
             }
         }
+        fn answer(&self, choice: ApprovalChoice) {
+            *self.choice.lock().unwrap() = choice;
+        }
         fn asked(&self) -> usize {
             self.asked.load(Ordering::SeqCst)
         }
     }
 
     impl Approver for Fake {
-        async fn ask(&self, _ask: ApprovalAsk) -> ApprovalChoice {
+        async fn ask(&self, ask: ApprovalAsk) -> ApprovalChoice {
+            self.seen.lock().unwrap().push(ask.access);
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.open.acquire().await.unwrap().forget();
-            self.choice
+            *self.choice.lock().unwrap()
         }
     }
 
@@ -164,7 +216,7 @@ mod tests {
         let fake = Fake::new(ApprovalChoice::ThisConnection);
         let gate = Gate::new(fake.clone());
         let verdict = gate
-            .check(1, &app("com.apple.Terminal", "s"), "c", None)
+            .check(1, Access::View, &app("com.apple.Terminal", "s"), "c", None)
             .await;
         assert_eq!(verdict, Verdict::Forbidden);
         assert_eq!(fake.asked(), 0);
@@ -175,10 +227,19 @@ mod tests {
         let fake = Fake::new(ApprovalChoice::ThisConnection);
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Allowed);
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Allowed);
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
         assert_eq!(fake.asked(), 1);
-        assert_eq!(gate.check(2, &a, "c", None).await, Verdict::Allowed);
+        assert_eq!(
+            gate.check(2, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
         assert_eq!(fake.asked(), 2);
     }
 
@@ -187,10 +248,19 @@ mod tests {
         let fake = Fake::new(ApprovalChoice::Deny);
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Denied
+        );
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Denied
+        );
         assert_eq!(fake.asked(), 1);
-        assert_eq!(gate.check(2, &a, "c", None).await, Verdict::Denied);
+        assert_eq!(
+            gate.check(2, Access::View, &a, "c", None).await,
+            Verdict::Denied
+        );
         assert_eq!(fake.asked(), 2);
     }
 
@@ -199,8 +269,14 @@ mod tests {
         let fake = Fake::new(ApprovalChoice::NoAnswer);
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Denied
+        );
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Denied
+        );
         assert_eq!(fake.asked(), 2);
     }
 
@@ -210,7 +286,10 @@ mod tests {
         let gate = Arc::new(Gate::new(fake.clone()));
         let spawn = || {
             let gate = gate.clone();
-            tokio::spawn(async move { gate.check(1, &app("com.a", "s"), "c", None).await })
+            tokio::spawn(async move {
+                gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                    .await
+            })
         };
         let (first, second) = (spawn(), spawn());
         for _ in 0..20 {
@@ -228,7 +307,10 @@ mod tests {
         let gate = Arc::new(Gate::new(fake.clone()));
         let task = {
             let gate = gate.clone();
-            tokio::spawn(async move { gate.check(1, &app("com.a", "s"), "c", None).await })
+            tokio::spawn(async move {
+                gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                    .await
+            })
         };
         for _ in 0..20 {
             tokio::task::yield_now().await;
@@ -237,8 +319,82 @@ mod tests {
         fake.open.add_permits(1);
         assert_eq!(task.await.unwrap(), Verdict::Denied);
         assert_eq!(
-            gate.check(1, &app("com.a", "s"), "c", None).await,
+            gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                .await,
             Verdict::Denied
         );
+    }
+
+    #[tokio::test]
+    async fn view_grant_does_not_allow_operating() {
+        let fake = Fake::new(ApprovalChoice::ThisConnection);
+        let gate = Gate::new(fake.clone());
+        let a = app("com.a", "s");
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        assert_eq!(
+            gate.check(1, Access::Operate, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        assert_eq!(*fake.seen.lock().unwrap(), [Access::View, Access::Operate]);
+    }
+
+    #[tokio::test]
+    async fn operate_grant_includes_viewing() {
+        let fake = Fake::new(ApprovalChoice::ThisConnection);
+        let gate = Gate::new(fake.clone());
+        let a = app("com.a", "s");
+        assert_eq!(
+            gate.check(1, Access::Operate, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        assert_eq!(fake.asked(), 1);
+    }
+
+    #[tokio::test]
+    async fn denying_operate_keeps_the_view_grant() {
+        let fake = Fake::new(ApprovalChoice::ThisConnection);
+        let gate = Gate::new(fake.clone());
+        let a = app("com.a", "s");
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        fake.answer(ApprovalChoice::Deny);
+        assert_eq!(
+            gate.check(1, Access::Operate, &a, "c", None).await,
+            Verdict::Denied
+        );
+        assert_eq!(
+            gate.check(1, Access::Operate, &a, "c", None).await,
+            Verdict::Denied
+        );
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Allowed
+        );
+        assert_eq!(fake.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn denying_view_also_refuses_operating_without_asking() {
+        let fake = Fake::new(ApprovalChoice::Deny);
+        let gate = Gate::new(fake.clone());
+        let a = app("com.a", "s");
+        assert_eq!(
+            gate.check(1, Access::View, &a, "c", None).await,
+            Verdict::Denied
+        );
+        assert_eq!(
+            gate.check(1, Access::Operate, &a, "c", None).await,
+            Verdict::Denied
+        );
+        assert_eq!(fake.asked(), 1);
     }
 }

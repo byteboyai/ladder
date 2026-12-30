@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use ladder_policy::{AppIdentity, Approver, Gate, Verdict};
+use ladder_policy::{Access, AppIdentity, Approver, Gate, Verdict};
 use ladder_proto::{ErrorCode, Image, ToolOutput};
 
 use crate::{
@@ -158,7 +158,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                 if !ladder_policy::is_forbidden(&window.app) {
                     self.desktop.ready()?;
                 }
-                let window = self.approve(&caller, window).await?;
+                let window = self.approve(&caller, Access::View, window).await?;
                 check_stopped()?;
                 let max = args
                     .max_elements
@@ -199,10 +199,15 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
     }
 
     /// Returns the window only if the app that owns it now is approved.
-    async fn approve(&self, caller: &Caller<'_>, window: Window) -> Result<Window, Failure> {
+    async fn approve(
+        &self,
+        caller: &Caller<'_>,
+        access: Access,
+        window: Window,
+    ) -> Result<Window, Failure> {
         let verdict = self
             .gate
-            .check(caller.conn, &window.app, caller.client, caller.cwd)
+            .check(caller.conn, access, &window.app, caller.client, caller.cwd)
             .await;
         journal::record(&format!(
             "conn={} app={} verdict={verdict:?}",

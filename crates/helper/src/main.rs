@@ -66,6 +66,7 @@ fn approval_demo() -> Result<(), String> {
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     runtime.spawn(async {
         let ask = ApprovalAsk {
+            access: ladder_policy::Access::Operate,
             app: AppIdentity {
                 bundle_id: Some("com.example.demo".into()),
                 signing: "demo".into(),

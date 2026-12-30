@@ -8,7 +8,7 @@ use std::{
 };
 
 use dispatch2::DispatchQueue;
-use ladder_policy::{ApprovalAsk, ApprovalChoice, Approver};
+use ladder_policy::{Access, ApprovalAsk, ApprovalChoice, Approver};
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
     runtime::AnyObject, sel,
@@ -72,16 +72,30 @@ pub(crate) fn claim(text: &str) -> String {
 pub fn warning_text(ask: &ApprovalAsk) -> String {
     let mut text = String::new();
     let id = ask.app.bundle_id.as_deref().unwrap_or_default();
+    let operate = ask.access == Access::Operate;
+    if operate {
+        text.push_str("允许后可以在这个应用里点击、输入、按键、滚动和拖动。\n");
+    }
     if WITH_TERMINAL.contains(&id) || id.starts_with("com.jetbrains.") {
-        text.push_str("这个应用带内置终端,批准后能看到终端里的内容。\n");
+        text.push_str(match operate {
+            true => "这个应用带内置终端,批准后能在里面执行命令。\n",
+            false => "这个应用带内置终端,批准后能看到终端里的内容。\n",
+        });
+    }
+    if operate && id == "com.apple.finder" {
+        text.push_str("能操作访达就能打开、移动和删除你的文件。\n");
     }
     text.push_str("允许只对这一次连接有效,请求方断开后需要重新批准。");
     text
 }
 
 pub fn ask_text(ask: &ApprovalAsk) -> String {
+    let wants = match ask.access {
+        Access::View => "查看",
+        Access::Operate => "操作",
+    };
     let mut text = format!(
-        "要查看的应用:{}\n标识:{}\n请求方(自称):{}\n",
+        "要{wants}的应用:{}\n标识:{}\n请求方(自称):{}\n",
         claim(&ask.app.name),
         claim(ask.app.bundle_id.as_deref().unwrap_or("无")),
         claim(&ask.claimed_client),
@@ -190,7 +204,7 @@ fn show(
     // No close button: the window goes away only through an answer.
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
-        rect(0.0, 0.0, 440.0, 270.0),
+        rect(0.0, 0.0, 440.0, 310.0),
         NSWindowStyleMask::Titled,
         NSBackingStoreType::Buffered,
         false,
@@ -208,10 +222,10 @@ fn show(
         return;
     };
     let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    label.setFrame(rect(20.0, 118.0, 400.0, 138.0));
+    label.setFrame(rect(20.0, 158.0, 400.0, 138.0));
     content.addSubview(&label);
     let warning = NSTextField::wrappingLabelWithString(&NSString::from_str(warning), mtm);
-    warning.setFrame(rect(20.0, 58.0, 400.0, 52.0));
+    warning.setFrame(rect(20.0, 58.0, 400.0, 92.0));
     content.addSubview(&warning);
     // No key equivalents: a stray Return must not approve anything.
     for (title, action, x) in [
@@ -272,7 +286,8 @@ impl Approver for AppKitApprover {
         let (sender, receiver) = oneshot::channel();
         let _close = CloseOnDrop(id);
         journal::record(&format!(
-            "asking about app={} for client={}",
+            "asking {:?} app={} for client={}",
+            ask.access,
             claim(ask.app.bundle_id.as_deref().unwrap_or("?")),
             claim(&ask.claimed_client)
         ));
@@ -295,7 +310,7 @@ impl Approver for AppKitApprover {
 mod tests {
     use super::*;
     use ApprovalChoice::{Deny, ThisConnection};
-    use ladder_policy::AppIdentity;
+    use ladder_policy::{Access, AppIdentity};
 
     fn ask(client: &str) -> ApprovalAsk {
         ApprovalAsk {
@@ -306,6 +321,7 @@ mod tests {
             },
             claimed_client: client.into(),
             claimed_cwd: Some("/tmp/p".into()),
+            access: Access::View,
         }
     }
 
@@ -325,6 +341,21 @@ mod tests {
         for part in ["自称", "claude", "TextEdit", "com.a", "/tmp/p"] {
             assert!(text.contains(part), "{part} missing: {text}");
         }
+    }
+
+    #[test]
+    fn operate_question_says_what_it_allows() {
+        let mut a = ask("c");
+        assert!(ask_text(&a).contains("要查看的应用"));
+        assert!(!warning_text(&a).contains("点击"));
+        a.access = Access::Operate;
+        assert!(ask_text(&a).contains("要操作的应用"));
+        assert!(warning_text(&a).contains("点击、输入"));
+        assert!(!warning_text(&a).contains("文件"));
+        a.app.bundle_id = Some("com.apple.finder".into());
+        assert!(warning_text(&a).contains("文件"));
+        a.app.bundle_id = Some("dev.zed.Zed".into());
+        assert!(warning_text(&a).contains("执行命令"));
     }
 
     #[test]

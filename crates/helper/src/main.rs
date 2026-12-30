@@ -8,7 +8,7 @@ mod ui;
 
 use std::{io::ErrorKind, process::ExitCode, sync::Arc};
 
-use ladder_policy::{Gate, TrustStore};
+use ladder_policy::Gate;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
@@ -35,10 +35,7 @@ fn serve() -> Result<(), String> {
     // AppKit keeps the main thread; the daemon runs on the runtime's threads.
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let _guard = runtime.enter();
-    let gate = Gate::new(
-        TrustStore::load(dir.join("trust.json")),
-        ui::approval::AppKitApprover::default(),
-    );
+    let gate = Gate::new(ui::approval::AppKitApprover::default());
     let helper = Arc::new(
         server::Helper::new(desktop::CuaDesktop::new()?, gate, is_allowed_host)
             .remember_stop_in(dir.join("stopped")),

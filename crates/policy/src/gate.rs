@@ -4,12 +4,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use crate::{AppIdentity, TrustStore, is_forbidden};
+use crate::{AppIdentity, is_forbidden};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalChoice {
     ThisConnection,
-    Always,
     Deny,
     /// Nobody answered: refused this time, asked again next time.
     NoAnswer,
@@ -44,8 +43,9 @@ struct Connections {
     dropped: HashSet<u64>,
 }
 
+/// Grants live only as long as the connection: nothing is kept on disk, where
+/// any process of this user could write itself one.
 pub struct Gate<A: Approver> {
-    trust: Mutex<TrustStore>,
     approver: A,
     connections: Mutex<Connections>,
     /// One question per app at a time.
@@ -53,18 +53,12 @@ pub struct Gate<A: Approver> {
 }
 
 impl<A: Approver> Gate<A> {
-    pub fn new(trust: TrustStore, approver: A) -> Self {
+    pub fn new(approver: A) -> Self {
         Self {
-            trust: Mutex::new(trust),
             approver,
             connections: Mutex::default(),
             asking: Mutex::default(),
         }
-    }
-
-    /// The store, for listing and revoking.
-    pub fn trust(&self) -> &Mutex<TrustStore> {
-        &self.trust
     }
 
     pub async fn check(
@@ -95,19 +89,10 @@ impl<A: Approver> Gate<A> {
             return Verdict::Denied;
         }
         let verdict = match choice {
-            ApprovalChoice::Deny | ApprovalChoice::NoAnswer => Verdict::Denied,
             ApprovalChoice::ThisConnection => Verdict::Allowed,
-            ApprovalChoice::Always => {
-                // Failing to write leaves only this connection's grant below.
-                if let Err(error) = self::lock(&self.trust).trust(app) {
-                    eprintln!("ladder: could not save trust: {error}");
-                }
-                Verdict::Allowed
-            }
+            ApprovalChoice::Deny | ApprovalChoice::NoAnswer => Verdict::Denied,
         };
-        // "Always" is answered from the store, so revoking it takes effect at once.
-        let stored = choice == ApprovalChoice::Always && self::lock(&self.trust).is_trusted(app);
-        if !stored && choice != ApprovalChoice::NoAnswer {
+        if choice != ApprovalChoice::NoAnswer {
             connections.answers.insert((conn, app.key()), verdict);
         }
         verdict
@@ -117,9 +102,6 @@ impl<A: Approver> Gate<A> {
         let connections = lock(&self.connections);
         if connections.dropped.contains(&conn) {
             return Some(Verdict::Denied);
-        }
-        if lock(&self.trust).is_trusted(app) {
-            return Some(Verdict::Allowed);
         }
         connections.answers.get(&(conn, app.key())).copied()
     }
@@ -177,17 +159,10 @@ mod tests {
         }
     }
 
-    fn store(name: &str) -> (std::path::PathBuf, TrustStore) {
-        let path =
-            std::env::temp_dir().join(format!("ladder-gate-{}-{name}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        (path.clone(), TrustStore::load(path))
-    }
-
     #[tokio::test]
     async fn forbidden_app_never_asks() {
-        let fake = Fake::new(ApprovalChoice::Always);
-        let gate = Gate::new(store("forbidden").1, fake.clone());
+        let fake = Fake::new(ApprovalChoice::ThisConnection);
+        let gate = Gate::new(fake.clone());
         let verdict = gate
             .check(1, &app("com.apple.Terminal", "s"), "c", None)
             .await;
@@ -198,7 +173,7 @@ mod tests {
     #[tokio::test]
     async fn this_connection_grant_does_not_carry_over() {
         let fake = Fake::new(ApprovalChoice::ThisConnection);
-        let gate = Gate::new(store("conn").1, fake.clone());
+        let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Allowed);
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Allowed);
@@ -210,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn deny_is_remembered_for_that_connection_only() {
         let fake = Fake::new(ApprovalChoice::Deny);
-        let gate = Gate::new(store("deny").1, fake.clone());
+        let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
@@ -222,43 +197,17 @@ mod tests {
     #[tokio::test]
     async fn an_unanswered_question_is_asked_again() {
         let fake = Fake::new(ApprovalChoice::NoAnswer);
-        let gate = Gate::new(store("noanswer").1, fake.clone());
+        let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
-        assert_eq!(fake.asked(), 2);
-    }
-
-    #[tokio::test]
-    async fn always_survives_reload_and_applies_to_any_client() {
-        let (path, trust) = store("always");
-        let a = app("com.a", "s");
-        let gate = Gate::new(trust, Fake::new(ApprovalChoice::Always));
-        assert_eq!(gate.check(1, &a, "one", None).await, Verdict::Allowed);
-        let fake = Fake::new(ApprovalChoice::Deny);
-        let gate = Gate::new(TrustStore::load(path), fake.clone());
-        assert_eq!(gate.check(9, &a, "two", None).await, Verdict::Allowed);
-        assert_eq!(fake.asked(), 0);
-    }
-
-    #[tokio::test]
-    async fn always_degrades_to_this_connection_when_the_store_cannot_be_written() {
-        let (path, _) = store("unwritable");
-        std::fs::write(&path, "").unwrap();
-        let fake = Fake::new(ApprovalChoice::Always);
-        let gate = Gate::new(TrustStore::load(path.join("trust.json")), fake.clone());
-        let a = app("com.a", "s");
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Allowed);
-        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Allowed);
-        assert_eq!(fake.asked(), 1);
-        assert_eq!(gate.check(2, &a, "c", None).await, Verdict::Allowed);
         assert_eq!(fake.asked(), 2);
     }
 
     #[tokio::test]
     async fn concurrent_checks_for_one_app_ask_once() {
         let fake = Fake::held(ApprovalChoice::ThisConnection);
-        let gate = Arc::new(Gate::new(store("concurrent").1, fake.clone()));
+        let gate = Arc::new(Gate::new(fake.clone()));
         let spawn = || {
             let gate = gate.clone();
             tokio::spawn(async move { gate.check(1, &app("com.a", "s"), "c", None).await })
@@ -275,8 +224,8 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_connection_while_asking_records_nothing() {
-        let fake = Fake::held(ApprovalChoice::Always);
-        let gate = Arc::new(Gate::new(store("dropped").1, fake.clone()));
+        let fake = Fake::held(ApprovalChoice::ThisConnection);
+        let gate = Arc::new(Gate::new(fake.clone()));
         let task = {
             let gate = gate.clone();
             tokio::spawn(async move { gate.check(1, &app("com.a", "s"), "c", None).await })
@@ -287,6 +236,9 @@ mod tests {
         gate.drop_connection(1);
         fake.open.add_permits(1);
         assert_eq!(task.await.unwrap(), Verdict::Denied);
-        assert!(gate.trust().lock().unwrap().entries().is_empty());
+        assert_eq!(
+            gate.check(1, &app("com.a", "s"), "c", None).await,
+            Verdict::Denied
+        );
     }
 }

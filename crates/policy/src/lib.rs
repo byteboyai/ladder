@@ -2,17 +2,13 @@
 
 mod forbidden;
 mod gate;
-mod trust;
 
 pub use forbidden::is_forbidden;
 pub use gate::{ApprovalAsk, ApprovalChoice, Approver, Gate, Verdict};
-pub use trust::TrustStore;
-
-use serde::{Deserialize, Serialize};
 
 /// An app as approval sees it: the same bundle id under another code signature
 /// is another app.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AppIdentity {
     pub bundle_id: Option<String>,
     pub signing: String,

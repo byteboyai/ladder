@@ -4,12 +4,12 @@ use std::{
     os::unix::net::UnixStream as StdUnixStream,
     path::PathBuf,
     sync::{
-        Arc, PoisonError,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use ladder_policy::{AppIdentity, Approver, Gate};
+use ladder_policy::{Approver, Gate};
 use ladder_proto::{Decoder, ErrorCode, Message, PROTOCOL_VERSION, Reply, Request, Role, encode};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -60,16 +60,6 @@ impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
             && error.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!("ladder: could not save the stop state: {error}");
-        }
-    }
-    fn trusted(&self) -> Vec<AppIdentity> {
-        let trust = self.tools.gate.trust().lock();
-        trust.unwrap_or_else(PoisonError::into_inner).entries()
-    }
-    fn revoke(&self, app: &AppIdentity) {
-        let trust = self.tools.gate.trust().lock();
-        if let Err(error) = trust.unwrap_or_else(PoisonError::into_inner).revoke(app) {
-            eprintln!("ladder: could not revoke trust: {error}");
         }
     }
     fn permissions(&self) -> (bool, bool) {
@@ -256,7 +246,7 @@ fn error(failure: Failure) -> Reply {
 mod tests {
     use super::*;
     use crate::tools::Window;
-    use ladder_policy::{AppIdentity, ApprovalAsk, ApprovalChoice, TrustStore};
+    use ladder_policy::{AppIdentity, ApprovalAsk, ApprovalChoice};
     use ladder_proto::{Image, ToolOutput};
     use std::sync::{
         Mutex,
@@ -354,9 +344,8 @@ mod tests {
 
     fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
         let base = std::env::temp_dir().join(format!("ls-{}-{name}", std::process::id()));
-        let (path, trust) = (base.with_extension("sock"), base.with_extension("json"));
+        let path = base.with_extension("sock");
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&trust);
         let windows = Arc::new(Mutex::new(vec![
             window(1, "com.a"),
             window(2, "com.apple.Terminal"),
@@ -365,7 +354,7 @@ mod tests {
         let fault = Arc::new(Mutex::new(Fault::None));
         let helper = Helper::new(
             FakeDesktop(windows.clone(), fault.clone()),
-            Gate::new(TrustStore::load(trust), Answer(choice, asked.clone())),
+            Gate::new(Answer(choice, asked.clone())),
             if controller { |_| true } else { |_| false },
         );
         let listener = UnixListener::bind(&path).unwrap();
@@ -458,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn first_message_must_be_hello_with_matching_version() {
-        let d = daemon("hello", ApprovalChoice::Always, false);
+        let d = daemon("hello", ApprovalChoice::ThisConnection, false);
         let mut skipped = Client::raw(&d).await;
         assert_eq!(
             code(skipped.tool("computer_list_windows", "{}").await),
@@ -471,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_windows_omits_forbidden_apps() {
-        let d = daemon("list", ApprovalChoice::Always, false);
+        let d = daemon("list", ApprovalChoice::ThisConnection, false);
         let mut client = Client::connect(&d, Role::Agent).await;
         let text = output(client.tool("computer_list_windows", "{}").await).text;
         assert!(text.contains("com.a"), "{text}");
@@ -507,7 +496,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_refuses_tools_until_resume() {
-        let d = daemon("stop", ApprovalChoice::Always, true);
+        let d = daemon("stop", ApprovalChoice::ThisConnection, true);
         let mut agent = Client::connect(&d, Role::Agent).await;
         let mut controller = Client::connect(&d, Role::Controller).await;
         assert_eq!(controller.call(Request::Stop).await, Reply::Ok);
@@ -519,32 +508,15 @@ mod tests {
 
     #[tokio::test]
     async fn controller_role_from_unverified_peer_is_refused() {
-        let d = daemon("unverified", ApprovalChoice::Always, false);
+        let d = daemon("unverified", ApprovalChoice::ThisConnection, false);
         let mut client = Client::raw(&d).await;
         let reply = client.call(hello(Role::Controller, PROTOCOL_VERSION)).await;
         assert_eq!(code(reply), ErrorCode::Forbidden);
     }
 
     #[tokio::test]
-    async fn menu_stop_and_revoke_apply_to_connected_agents() {
-        let d = daemon("menu", ApprovalChoice::Always, false);
-        let mut client = Client::connect(&d, Role::Agent).await;
-        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
-        let trusted = d.menu.trusted();
-        assert_eq!(trusted.len(), 1);
-        d.menu.revoke(&trusted[0]);
-        assert!(d.menu.trusted().is_empty());
-        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
-        assert_eq!(d.asked.load(Ordering::SeqCst), 2);
-        d.menu.set_stopped(true);
-        assert!(d.menu.stopped());
-        let reply = client.tool("computer_list_windows", "{}").await;
-        assert_eq!(code(reply), ErrorCode::Stopped);
-    }
-
-    #[tokio::test]
     async fn failed_capture_is_an_error_that_says_why() {
-        let d = daemon("noimage", ApprovalChoice::Always, false);
+        let d = daemon("noimage", ApprovalChoice::ThisConnection, false);
         let mut client = Client::connect(&d, Role::Agent).await;
         *d.fault.lock().unwrap() = Fault::NoImage;
         let reply = client.tool("computer_observe", r#"{"window_id":1}"#).await;
@@ -553,7 +525,7 @@ mod tests {
 
     #[tokio::test]
     async fn permission_revoked_during_capture_is_reported_as_missing() {
-        let d = daemon("revoked", ApprovalChoice::Always, false);
+        let d = daemon("revoked", ApprovalChoice::ThisConnection, false);
         let mut client = Client::connect(&d, Role::Agent).await;
         *d.fault.lock().unwrap() = Fault::RevokedDuringCapture;
         let reply = client.tool("computer_observe", r#"{"window_id":1}"#).await;
@@ -562,7 +534,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_pressed_during_capture_withholds_the_screenshot() {
-        let d = daemon("midstop", ApprovalChoice::Always, false);
+        let d = daemon("midstop", ApprovalChoice::ThisConnection, false);
         let mut client = Client::connect(&d, Role::Agent).await;
         *d.fault.lock().unwrap() = Fault::Slow;
         let menu = d.menu.clone();
@@ -598,10 +570,7 @@ mod tests {
                 Arc::new(Mutex::new(vec![window(1, "com.a")])),
                 Arc::default(),
             ),
-            Gate::new(
-                TrustStore::load(base.with_extension("json")),
-                Held(closed.clone()),
-            ),
+            Gate::new(Held(closed.clone())),
             |_| false,
         );
         tokio::spawn(run(UnixListener::bind(&path).unwrap(), Arc::new(helper)));
@@ -642,13 +611,9 @@ mod tests {
         let file = std::env::temp_dir().join(format!("ls-{}-stopmark", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let start = || {
-            let base = std::env::temp_dir().join(format!("ls-{}-stopmark-t", std::process::id()));
             Helper::new(
                 FakeDesktop(Arc::default(), Arc::default()),
-                Gate::new(
-                    TrustStore::load(base),
-                    Answer(ApprovalChoice::Deny, Arc::default()),
-                ),
+                Gate::new(Answer(ApprovalChoice::Deny, Arc::default())),
                 |_| false,
             )
             .remember_stop_in(file.clone())
@@ -662,7 +627,7 @@ mod tests {
 
     #[tokio::test]
     async fn agent_role_cannot_stop_or_resume() {
-        let d = daemon("agentstop", ApprovalChoice::Always, true);
+        let d = daemon("agentstop", ApprovalChoice::ThisConnection, true);
         let mut client = Client::connect(&d, Role::Agent).await;
         assert_eq!(code(client.call(Request::Stop).await), ErrorCode::Forbidden);
         assert_eq!(

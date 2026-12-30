@@ -23,6 +23,12 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
 cp "$BIN" "$APP/Contents/MacOS/ladder"
 cp app/Info.plist "$APP/Contents/Info.plist"
+# The local identity lives in a keychain that is unlocked only to sign.
+KEYCHAIN="$HOME/Library/Keychains/byteboy-signing.keychain-db"
+if [[ "$CODESIGN_IDENTITY" == "ByteBoy Local Signing" && -f "$KEYCHAIN" ]]; then
+  trap 'security lock-keychain "$KEYCHAIN"' EXIT
+  security unlock-keychain "$KEYCHAIN" >&2
+fi
 codesign --force --sign "$CODESIGN_IDENTITY" --options runtime --timestamp=none "$APP"
 codesign --verify --deep --strict "$APP"
 echo "$APP"

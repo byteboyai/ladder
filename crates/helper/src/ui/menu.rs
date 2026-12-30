@@ -1,8 +1,7 @@
-//! The menu bar item: status, stop, trusted apps, quit.
+//! The menu bar item: status, stop, quit.
 
-use std::{cell::RefCell, sync::Arc};
+use std::sync::Arc;
 
-use ladder_policy::AppIdentity;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
     rc::Retained,
@@ -21,8 +20,6 @@ use crate::permissions;
 pub trait MenuModel: Send + Sync {
     fn stopped(&self) -> bool;
     fn set_stopped(&self, stopped: bool);
-    fn trusted(&self) -> Vec<AppIdentity>;
-    fn revoke(&self, app: &AppIdentity);
     /// `(accessibility, screen_recording)`.
     fn permissions(&self) -> (bool, bool);
 }
@@ -32,8 +29,6 @@ const SETTINGS_URL: &str =
 
 struct Ivars {
     model: Arc<dyn MenuModel>,
-    /// The apps as listed when the menu opened; a revoke item's tag indexes it.
-    listed: RefCell<Vec<AppIdentity>>,
 }
 
 define_class!(
@@ -58,14 +53,6 @@ define_class!(
         fn toggle_stop(&self, _sender: Option<&AnyObject>) {
             let model = &self.ivars().model;
             model.set_stopped(!model.stopped());
-        }
-
-        #[unsafe(method(revoke:))]
-        fn revoke(&self, sender: &NSMenuItem) {
-            let listed = self.ivars().listed.borrow();
-            if let Some(app) = usize::try_from(sender.tag()).ok().and_then(|i| listed.get(i)) {
-                self.ivars().model.revoke(app);
-            }
         }
 
         #[unsafe(method(quit:))]
@@ -121,19 +108,6 @@ impl Controller {
         };
         menu.addItem(&self.item(stop, Some(sel!(toggleStop:))));
         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
-        let apps = model.trusted();
-        if apps.is_empty() {
-            menu.addItem(&self.item("没有“一直允许”的应用", None));
-        } else {
-            menu.addItem(&self.item("一直允许的应用(点击撤销):", None));
-        }
-        for (index, app) in apps.iter().enumerate() {
-            let item = self.item(&app.name, Some(sel!(revoke:)));
-            item.setTag(index as isize);
-            menu.addItem(&item);
-        }
-        self.ivars().listed.replace(apps);
-        menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
         menu.addItem(&self.item("退出 Ladder AI Helper", Some(sel!(quit:))));
     }
 }
@@ -145,10 +119,7 @@ pub struct MenuBar {
 }
 
 pub fn install(mtm: MainThreadMarker, model: Arc<dyn MenuModel>) -> MenuBar {
-    let controller = Controller::alloc(mtm).set_ivars(Ivars {
-        model,
-        listed: RefCell::default(),
-    });
+    let controller = Controller::alloc(mtm).set_ivars(Ivars { model });
     let controller: Retained<Controller> = unsafe { msg_send![super(controller), init] };
     let status = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
     if let Some(button) = status.button(mtm) {

@@ -72,7 +72,7 @@ pub fn warning_text(ask: &ApprovalAsk) -> String {
     if WITH_TERMINAL.contains(&id) || id.starts_with("com.jetbrains.") {
         text.push_str("这个应用带内置终端,批准后能看到终端里的内容。\n");
     }
-    text.push_str("“一直允许”对本机所有程序生效,不只这一个请求方。");
+    text.push_str("允许只对这一次连接有效,请求方断开后需要重新批准。");
     text
 }
 
@@ -180,11 +180,6 @@ define_class!(
             clicked(self.mtm(), self.ivars().id, ApprovalChoice::ThisConnection);
         }
 
-        #[unsafe(method(always:))]
-        fn always(&self, _sender: Option<&AnyObject>) {
-            clicked(self.mtm(), self.ivars().id, ApprovalChoice::Always);
-        }
-
         #[unsafe(method(deny:))]
         fn deny(&self, _sender: Option<&AnyObject>) {
             clicked(self.mtm(), self.ivars().id, ApprovalChoice::Deny);
@@ -229,7 +224,6 @@ fn show(
     // No key equivalents: a stray Return must not approve anything.
     for (title, action, x) in [
         ("拒绝", sel!(deny:), 20.0),
-        ("一直允许", sel!(always:), 200.0),
         ("本次允许", sel!(once:), 310.0),
     ] {
         // SAFETY: the target outlives the button and implements the action.
@@ -300,7 +294,7 @@ impl Approver for AppKitApprover {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ApprovalChoice::{Always, Deny, ThisConnection};
+    use ApprovalChoice::{Deny, ThisConnection};
     use ladder_policy::AppIdentity;
 
     fn ask(client: &str) -> ApprovalAsk {
@@ -318,15 +312,15 @@ mod tests {
     #[test]
     fn approve_needs_500ms_and_a_hardware_click() {
         let ms = Duration::from_millis;
-        assert!(!accepts_click(ms(499), 0, Always));
-        assert!(accepts_click(ms(500), 0, Always));
-        assert!(!accepts_click(ms(2000), 1234, Always));
+        assert!(!accepts_click(ms(499), 0, ThisConnection));
+        assert!(accepts_click(ms(500), 0, ThisConnection));
+        assert!(!accepts_click(ms(2000), 1234, ThisConnection));
         assert!(!accepts_click(ms(2000), -1, ThisConnection));
         assert!(accepts_click(ms(0), 1234, Deny));
     }
 
     #[test]
-    fn ask_text_marks_client_as_claimed_and_always_as_global() {
+    fn ask_text_marks_client_as_claimed_and_grant_as_temporary() {
         let text = ask_text(&ask("claude"));
         for part in ["自称", "claude", "TextEdit", "com.a", "/tmp/p"] {
             assert!(text.contains(part), "{part} missing: {text}");
@@ -348,12 +342,12 @@ mod tests {
     }
 
     #[test]
-    fn the_global_warning_is_not_part_of_the_caller_text() {
+    fn the_scope_note_is_not_part_of_the_caller_text() {
         let long = "宽".repeat(500);
         let mut a = ask(&long);
         a.claimed_cwd = Some(long.clone());
-        assert!(!ask_text(&a).contains("所有程序"));
-        assert!(warning_text(&a).contains("对本机所有程序生效"));
+        assert!(!ask_text(&a).contains("这一次连接"));
+        assert!(warning_text(&a).contains("只对这一次连接有效"));
         assert!(ask_text(&a).chars().count() < 160, "{}", ask_text(&a));
     }
 

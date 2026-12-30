@@ -1,11 +1,17 @@
 //! The tools agents can call, over an abstract desktop.
 
-use std::future::Future;
+use std::{
+    collections::HashMap,
+    future::Future,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use ladder_policy::{Access, AppIdentity, Approver, Gate, Verdict};
 use ladder_proto::{ErrorCode, Image, ToolOutput};
 
 use crate::{
+    act,
+    actions::{self, Action},
     journal,
     tree::{self, Snapshot},
     ui::approval::claim,
@@ -21,15 +27,52 @@ pub struct Window {
 
 pub trait Desktop: Send + Sync + 'static {
     fn windows(&self) -> impl Future<Output = Result<Vec<Window>, ErrorCode>> + Send;
+    /// `session` names the caller's snapshots inside the driver.
     fn observe(
         &self,
         window: &Window,
+        session: &str,
         max_elements: u32,
     ) -> impl Future<Output = Result<Observation, ErrorCode>> + Send;
+    /// Sends one input to the window, in the background.
+    fn perform(
+        &self,
+        window: &Window,
+        session: &str,
+        action: &Action,
+    ) -> impl Future<Output = Result<Outcome, ErrorCode>> + Send;
+    /// Whether a password field, or secure input, has the keyboard.
+    fn focus_is_secure(&self, pid: i32) -> bool;
     /// Fails when the screen cannot be captured right now.
     fn ready(&self) -> Result<(), ErrorCode>;
     /// `(accessibility, screen_recording)`.
     fn permissions(&self) -> (bool, bool);
+}
+
+/// What came of an input. The driver often cannot tell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Confirmed,
+    Unverified,
+    Refused(String),
+}
+
+impl Outcome {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::Unverified => "unverified",
+            Self::Refused(_) => "refused",
+        }
+    }
+}
+
+/// What one connection was last shown of one window.
+pub(crate) struct Seen {
+    pub pid: i32,
+    pub app: AppIdentity,
+    pub snapshot_id: String,
+    pub snapshot: Snapshot,
 }
 
 /// One look at a window, as the driver reports it.
@@ -45,7 +88,7 @@ pub struct Observation {
 }
 
 /// What the agent is told about a window.
-fn describe(window_id: u32, seen: Observation) -> (ToolOutput, Snapshot) {
+pub(crate) fn describe(window_id: u32, seen: Observation) -> (ToolOutput, Snapshot) {
     let (tree, snapshot) = tree::window_only(&seen.tree, seen.width, seen.height);
     let mut text = format!(
         "window_id={window_id} size={}x{}\nTo act on row [N] pass element \"{}:N\"; x and y \
@@ -93,6 +136,12 @@ pub fn failure(code: ErrorCode) -> Failure {
         ErrorCode::Stopped => "the user stopped Ladder AI Helper",
         ErrorCode::NoSuchWindow => "no such window; call computer_list_windows again",
         ErrorCode::Driver => "the desktop driver failed",
+        ErrorCode::NotObserved => {
+            "call computer_observe on this window first, and use what it returns"
+        }
+        ErrorCode::WindowBusy => "another agent is operating this window",
+        ErrorCode::SecureField => "Ladder never types into password fields",
+        ErrorCode::OutOfBounds => "that point is outside the window's screenshot",
         ErrorCode::Version => "protocol version mismatch",
         ErrorCode::Internal => "bad request",
     };
@@ -118,7 +167,11 @@ pub struct Tools<D, A: Approver> {
     pub desktop: D,
     pub gate: Gate<A>,
     /// The desktop does one thing at a time. Not held while the user decides.
-    turn: tokio::sync::Mutex<()>,
+    pub(crate) turn: tokio::sync::Mutex<()>,
+    /// By connection and window.
+    shown: Mutex<HashMap<(u64, u32), Seen>>,
+    /// The connection operating each window.
+    operators: Mutex<HashMap<u32, u64>>,
 }
 
 impl<D: Desktop, A: Approver> Tools<D, A> {
@@ -127,6 +180,8 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             desktop,
             gate,
             turn: Default::default(),
+            shown: Default::default(),
+            operators: Default::default(),
         }
     }
 
@@ -160,26 +215,20 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                 }
                 let window = self.approve(&caller, Access::View, window).await?;
                 check_stopped()?;
-                let max = args
-                    .max_elements
-                    .unwrap_or(DEFAULT_MAX_ELEMENTS)
-                    .clamp(1, MAX_ELEMENTS);
                 let _turn = self.turn.lock().await;
                 self.desktop.ready()?;
-                let seen = self.desktop.observe(&window, max).await?;
+                let view = self.look(caller.conn, &window, args.max_elements).await?;
                 // The user may have pressed stop while the capture ran.
                 check_stopped()?;
-                if seen.images.is_empty() {
-                    // The driver reports a failed capture as success with text.
-                    self.desktop.ready()?;
-                    return Err(Failure {
-                        code: ErrorCode::Driver,
-                        message: "no screenshot could be taken of this window; if Screen \
-                                  Recording was just changed, quit and reopen Ladder AI Helper"
-                            .into(),
-                    });
-                }
-                Ok(describe(window.window_id, seen).0)
+                Ok(view)
+            }
+            "computer_click" | "computer_type" | "computer_press_key" | "computer_scroll"
+            | "computer_drag" => {
+                let call = actions::parse(name, args_json).map_err(|message| Failure {
+                    code: ErrorCode::Internal,
+                    message,
+                })?;
+                self.act(caller, call, stopped).await
             }
             other => Err(Failure {
                 code: ErrorCode::Internal,
@@ -188,7 +237,66 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
         }
     }
 
-    async fn find(&self, window_id: u32) -> Result<Window, Failure> {
+    /// A screenshot and the controls, remembered as what this connection saw.
+    /// The caller holds `turn`.
+    pub(crate) async fn look(
+        &self,
+        conn: u64,
+        window: &Window,
+        max_elements: Option<u32>,
+    ) -> Result<ToolOutput, Failure> {
+        let max = max_elements
+            .unwrap_or(DEFAULT_MAX_ELEMENTS)
+            .clamp(1, MAX_ELEMENTS);
+        let observed = self
+            .desktop
+            .observe(window, &act::session(conn), max)
+            .await?;
+        if observed.images.is_empty() {
+            // The driver reports a failed capture as success with text.
+            self.desktop.ready()?;
+            return Err(Failure {
+                code: ErrorCode::Driver,
+                message: "no screenshot could be taken of this window; if Screen Recording was \
+                          just changed, quit and reopen Ladder AI Helper"
+                    .into(),
+            });
+        }
+        let snapshot_id = observed.snapshot_id.clone();
+        let (output, snapshot) = describe(window.window_id, observed);
+        let seen = Seen {
+            pid: window.pid,
+            app: window.app.clone(),
+            snapshot_id,
+            snapshot,
+        };
+        self.shown().insert((conn, window.window_id), seen);
+        Ok(output)
+    }
+
+    pub(crate) fn shown(&self) -> MutexGuard<'_, HashMap<(u64, u32), Seen>> {
+        lock(&self.shown)
+    }
+
+    pub(crate) fn forget(&self, conn: u64, window_id: u32) {
+        lock(&self.shown).remove(&(conn, window_id));
+    }
+
+    /// A window is operated by one connection until that connection ends.
+    pub(crate) fn claim_window(&self, conn: u64, window_id: u32) -> Result<(), Failure> {
+        match *lock(&self.operators).entry(window_id).or_insert(conn) == conn {
+            true => Ok(()),
+            false => Err(failure(ErrorCode::WindowBusy)),
+        }
+    }
+
+    pub fn drop_connection(&self, conn: u64) {
+        self.gate.drop_connection(conn);
+        lock(&self.shown).retain(|(c, _), _| *c != conn);
+        lock(&self.operators).retain(|_, c| *c != conn);
+    }
+
+    pub(crate) async fn find(&self, window_id: u32) -> Result<Window, Failure> {
         let _turn = self.turn.lock().await;
         self.desktop
             .windows()
@@ -199,7 +307,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
     }
 
     /// Returns the window only if the app that owns it now is approved.
-    async fn approve(
+    pub(crate) async fn approve(
         &self,
         caller: &Caller<'_>,
         access: Access,
@@ -227,6 +335,10 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             }
         }
     }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn list(windows: &[Window]) -> ToolOutput {

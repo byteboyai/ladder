@@ -142,7 +142,7 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         () = reader => worker.abort(),
         _ = &mut worker => {}
     }
-    helper.tools.gate.drop_connection(conn);
+    helper.tools.drop_connection(conn);
     journal::record(&format!("conn={conn} closed"));
 }
 
@@ -263,7 +263,8 @@ fn error(failure: Failure) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::{Observation, Window};
+    use crate::actions::{Action, Target};
+    use crate::tools::{Observation, Outcome, Window};
     use ladder_policy::{AppIdentity, ApprovalAsk, ApprovalChoice};
     use ladder_proto::{Image, ToolOutput};
     use std::sync::{
@@ -272,7 +273,23 @@ mod tests {
     };
 
     #[derive(Clone)]
-    struct FakeDesktop(Arc<Mutex<Vec<Window>>>, Arc<Mutex<Fault>>);
+    struct FakeDesktop(
+        Arc<Mutex<Vec<Window>>>,
+        Arc<Mutex<Fault>>,
+        Arc<Mutex<Hands>>,
+    );
+
+    /// What the fake was asked to do, and how it should behave.
+    #[derive(Default)]
+    struct Hands {
+        done: Vec<Action>,
+        secure: bool,
+        secure_after_click: bool,
+        closes_window: bool,
+        opens_window: bool,
+        slow: bool,
+        refuses: bool,
+    }
 
     /// What goes wrong during a capture.
     #[derive(Clone, Copy, Default, PartialEq)]
@@ -289,7 +306,12 @@ mod tests {
         async fn windows(&self) -> Result<Vec<Window>, ErrorCode> {
             Ok(self.0.lock().unwrap().clone())
         }
-        async fn observe(&self, window: &Window, _max: u32) -> Result<Observation, ErrorCode> {
+        async fn observe(
+            &self,
+            window: &Window,
+            _session: &str,
+            _max: u32,
+        ) -> Result<Observation, ErrorCode> {
             let fault = *self.1.lock().unwrap();
             if fault == Fault::Slow {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -305,6 +327,39 @@ mod tests {
                 base64: "AAAA".into(),
             };
             Ok(observation(window, vec![image]))
+        }
+        async fn perform(
+            &self,
+            window: &Window,
+            _session: &str,
+            action: &Action,
+        ) -> Result<Outcome, ErrorCode> {
+            let slow = self.2.lock().unwrap().slow;
+            if slow {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            let mut hands = self.2.lock().unwrap();
+            hands.done.push(action.clone());
+            if hands.secure_after_click && matches!(action, Action::Click { .. }) {
+                hands.secure = true;
+            }
+            let mut windows = self.0.lock().unwrap();
+            if hands.closes_window {
+                windows.retain(|w| w.window_id != window.window_id);
+            }
+            if hands.opens_window {
+                let mut new = window.clone();
+                new.window_id = 77;
+                new.title = "Save dialog".into();
+                windows.push(new);
+            }
+            Ok(match hands.refuses {
+                true => Outcome::Refused("stale_element_token".into()),
+                false => Outcome::Unverified,
+            })
+        }
+        fn focus_is_secure(&self, _pid: i32) -> bool {
+            self.2.lock().unwrap().secure
         }
         fn ready(&self) -> Result<(), ErrorCode> {
             // The grant looks fine until a capture has failed.
@@ -366,6 +421,7 @@ mod tests {
         asked: Arc<AtomicUsize>,
         menu: Arc<dyn MenuModel>,
         fault: Arc<Mutex<Fault>>,
+        hands: Arc<Mutex<Hands>>,
     }
 
     fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
@@ -378,8 +434,9 @@ mod tests {
         ]));
         let asked = Arc::new(AtomicUsize::new(0));
         let fault = Arc::new(Mutex::new(Fault::None));
+        let hands = Arc::new(Mutex::new(Hands::default()));
         let helper = Helper::new(
-            FakeDesktop(windows.clone(), fault.clone()),
+            FakeDesktop(windows.clone(), fault.clone(), hands.clone()),
             Gate::new(Answer(choice, asked.clone())),
             if controller { |_| true } else { |_| false },
         );
@@ -393,6 +450,7 @@ mod tests {
             asked,
             menu,
             fault,
+            hands,
         }
     }
 
@@ -595,6 +653,7 @@ mod tests {
             FakeDesktop(
                 Arc::new(Mutex::new(vec![window(1, "com.a")])),
                 Arc::default(),
+                Arc::default(),
             ),
             Gate::new(Held(closed.clone())),
             |_| false,
@@ -638,7 +697,7 @@ mod tests {
         let _ = std::fs::remove_file(&file);
         let start = || {
             Helper::new(
-                FakeDesktop(Arc::default(), Arc::default()),
+                FakeDesktop(Arc::default(), Arc::default(), Arc::default()),
                 Gate::new(Answer(ApprovalChoice::Deny, Arc::default())),
                 |_| false,
             )
@@ -708,5 +767,216 @@ mod tests {
             ErrorCode::Forbidden
         );
         output(client.tool("computer_list_windows", "{}").await);
+    }
+
+    async fn looked(d: &Daemon) -> Client {
+        let mut client = Client::connect(d, Role::Agent).await;
+        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
+        client
+    }
+
+    const CLICK: &str = r#"{"window_id":1,"x":5,"y":5}"#;
+    const TYPE: &str = r#"{"window_id":1,"text":"hunter2"}"#;
+
+    fn done(d: &Daemon) -> Vec<Action> {
+        d.hands.lock().unwrap().done.clone()
+    }
+
+    #[tokio::test]
+    async fn acting_needs_a_prior_observe() {
+        let d = daemon("blind", ApprovalChoice::ThisConnection, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let reply = client.tool("computer_click", CLICK).await;
+        assert_eq!(code(reply), ErrorCode::NotObserved);
+        assert_eq!(done(&d), []);
+        assert_eq!(d.asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn point_outside_the_screenshot_never_reaches_the_driver() {
+        let d = daemon("bounds", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        for (tool, args) in [
+            ("computer_click", r#"{"window_id":1,"x":100,"y":5}"#),
+            ("computer_click", r#"{"window_id":1,"x":5,"y":50}"#),
+            (
+                "computer_drag",
+                r#"{"window_id":1,"from_x":5,"from_y":5,"to_x":500,"to_y":5}"#,
+            ),
+        ] {
+            assert_eq!(code(client.tool(tool, args).await), ErrorCode::OutOfBounds);
+        }
+        assert_eq!(done(&d), []);
+    }
+
+    #[tokio::test]
+    async fn element_row_not_shown_to_the_agent_is_refused() {
+        let d = daemon("menurow", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        // Row 3 is in the menu bar; the other token is from an older snapshot.
+        for element in ["s0000002a:3", "s00000001:1"] {
+            let args = format!(r#"{{"window_id":1,"element":"{element}"}}"#);
+            let reply = client.tool("computer_click", &args).await;
+            assert_eq!(code(reply), ErrorCode::NotObserved);
+        }
+        assert_eq!(done(&d), []);
+    }
+
+    #[tokio::test]
+    async fn typing_and_keys_are_refused_on_a_secure_field() {
+        let d = daemon("secure", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().secure = true;
+        let reply = client.tool("computer_type", TYPE).await;
+        assert_eq!(code(reply), ErrorCode::SecureField);
+        let key = r#"{"window_id":1,"key":"a"}"#;
+        let reply = client.tool("computer_press_key", key).await;
+        assert_eq!(code(reply), ErrorCode::SecureField);
+        assert_eq!(done(&d), []);
+    }
+
+    #[tokio::test]
+    async fn secure_focus_after_the_click_still_blocks_typing() {
+        let d = daemon("secure-click", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().secure_after_click = true;
+        let args = r#"{"window_id":1,"element":"s0000002a:1","text":"hunter2"}"#;
+        let reply = client.tool("computer_type", args).await;
+        assert_eq!(code(reply), ErrorCode::SecureField);
+        assert!(
+            matches!(done(&d)[..], [Action::Click { .. }]),
+            "{:?}",
+            done(&d)
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_at_a_target_clicks_it_then_types_into_the_focus() {
+        let d = daemon("click-type", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        let args = r#"{"window_id":1,"x":5,"y":5,"text":"hi"}"#;
+        output(client.tool("computer_type", args).await);
+        match &done(&d)[..] {
+            [
+                Action::Click {
+                    target: Target::Point { x: 5, y: 5 },
+                    ..
+                },
+                Action::Type { target: None, text },
+            ] => assert_eq!(text, "hi"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn second_connection_gets_window_busy_until_the_first_leaves() {
+        let d = daemon("busy", ApprovalChoice::ThisConnection, false);
+        let mut first = looked(&d).await;
+        let mut second = looked(&d).await;
+        output(first.tool("computer_click", CLICK).await);
+        let reply = second.tool("computer_click", CLICK).await;
+        assert_eq!(code(reply), ErrorCode::WindowBusy);
+        drop(first);
+        for _ in 0..100 {
+            if let Reply::Tool(_) = second.tool("computer_click", CLICK).await {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the window was never released");
+    }
+
+    #[tokio::test]
+    async fn result_carries_outcome_and_a_new_screenshot() {
+        let d = daemon("result", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(
+            out.text.starts_with("outcome: unverified\n"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("s0000002a:"));
+        assert_eq!(out.images.len(), 1);
+        assert!(!out.is_error);
+        // Once to view, once to operate.
+        assert_eq!(d.asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_an_error_with_a_fresh_screenshot_and_stops_there() {
+        let d = daemon("refused", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().refuses = true;
+        let args = r#"{"window_id":1,"x":5,"y":5,"text":"hi"}"#;
+        let out = output(client.tool("computer_type", args).await);
+        assert!(out.is_error);
+        assert!(
+            out.text
+                .starts_with("outcome: refused\nreason: stale_element_token\n"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.images.len(), 1);
+        // The click was refused, so nothing was typed.
+        assert!(
+            matches!(done(&d)[..], [Action::Click { .. }]),
+            "{:?}",
+            done(&d)
+        );
+    }
+
+    #[tokio::test]
+    async fn closed_window_returns_outcome_without_screenshot() {
+        let d = daemon("closed", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().closes_window = true;
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(out.text.contains("window is gone"), "{}", out.text);
+        assert!(out.images.is_empty());
+    }
+
+    #[tokio::test]
+    async fn new_windows_of_the_app_are_listed_in_the_result() {
+        let d = daemon("dialog", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().opens_window = true;
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(
+            out.text.contains("77") && out.text.contains("Save dialog"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_before_or_during_an_action_is_honoured() {
+        let d = daemon("stop-act", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.menu.set_stopped(true);
+        let reply = client.tool("computer_click", CLICK).await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
+        assert_eq!(done(&d), []);
+        d.menu.set_stopped(false);
+        d.hands.lock().unwrap().slow = true;
+        let menu = d.menu.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            menu.set_stopped(true);
+        });
+        let reply = client.tool("computer_click", CLICK).await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
+    }
+
+    #[tokio::test]
+    async fn typed_text_is_not_logged() {
+        let file = std::env::temp_dir().join(format!("ls-{}-events.log", std::process::id()));
+        crate::journal::init(file.clone());
+        let d = daemon("quiet", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        output(client.tool("computer_type", TYPE).await);
+        // Which file the process logs to was decided by whoever came first.
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(!text.contains("hunter2"), "{text}");
     }
 }

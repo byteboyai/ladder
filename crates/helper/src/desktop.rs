@@ -8,8 +8,9 @@ use ladder_proto::{ErrorCode, Image};
 use objc2_app_kit::NSRunningApplication;
 
 use crate::{
+    actions::Action,
     journal, permissions,
-    tools::{Desktop, Observation, Window},
+    tools::{Desktop, Observation, Outcome, Window},
 };
 
 /// Long edge of screenshots sent to agents.
@@ -135,10 +136,16 @@ impl Desktop for CuaDesktop {
             .collect())
     }
 
-    async fn observe(&self, window: &Window, max_elements: u32) -> Result<Observation, ErrorCode> {
+    async fn observe(
+        &self,
+        window: &Window,
+        session: &str,
+        max_elements: u32,
+    ) -> Result<Observation, ErrorCode> {
         let args = serde_json::json!({
             "pid": window.pid,
             "window_id": window.window_id,
+            "session": session,
             "max_elements": max_elements,
             "max_image_dimension": MAX_IMAGE_DIMENSION,
         });
@@ -160,6 +167,19 @@ impl Desktop for CuaDesktop {
             })
             .collect();
         Ok(seen)
+    }
+
+    async fn perform(
+        &self,
+        _window: &Window,
+        _session: &str,
+        _action: &Action,
+    ) -> Result<Outcome, ErrorCode> {
+        Err(ErrorCode::Driver)
+    }
+
+    fn focus_is_secure(&self, _pid: i32) -> bool {
+        true
     }
 
     fn ready(&self) -> Result<(), ErrorCode> {

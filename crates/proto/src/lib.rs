@@ -73,6 +73,10 @@ pub enum ErrorCode {
     NoSuchWindow,
     Driver,
     Internal,
+    NotObserved,
+    WindowBusy,
+    SecureField,
+    OutOfBounds,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

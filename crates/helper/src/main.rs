@@ -1,4 +1,4 @@
-#[allow(dead_code)]
+mod act;
 mod actions;
 mod desktop;
 mod journal;

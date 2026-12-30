@@ -982,6 +982,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refusal_that_opened_a_window_is_only_unverified() {
+        // Pressing a button that opens a modal dialog comes back as failed.
+        let d = daemon("refused-opened", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().refuses = true;
+        d.hands.lock().unwrap().opens_window = true;
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.starts_with("outcome: unverified\n"),
+            "{}",
+            out.text
+        );
+        assert_eq!(d.hands.lock().unwrap().settled, 1);
+    }
+
+    #[tokio::test]
     async fn closed_window_returns_outcome_without_screenshot() {
         let d = daemon("closed", ApprovalChoice::ThisConnection, false);
         let mut client = looked(&d).await;

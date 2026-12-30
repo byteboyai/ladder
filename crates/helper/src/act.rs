@@ -191,12 +191,13 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                 return Err(failure(ErrorCode::SecureField));
             }
             let came = self.desktop.perform(window, &session, &step).await?;
+            // Even a refused one was handed to the app, and may have done something.
+            *sent += 1;
             match came {
                 Outcome::Refused(_) => return Ok(came),
                 Outcome::Unverified => outcome = came,
                 Outcome::Confirmed => {}
             }
-            *sent += 1;
         }
         Ok(outcome)
     }
@@ -219,14 +220,20 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
         before: &[Window],
         outcome: Outcome,
     ) -> Result<ToolOutput, Failure> {
+        let now = self.desktop.windows().await?;
+        let of_app = || now.iter().filter(|w| w.pid == window.pid);
+        let opened = of_app().any(|w| before.iter().all(|b| b.window_id != w.window_id));
+        // A new window shows that something did happen, whatever was reported.
+        let outcome = match outcome {
+            Outcome::Refused(_) if opened => Outcome::Unverified,
+            outcome => outcome,
+        };
         let mut head = format!("outcome: {}\n", outcome.name());
         let refused = matches!(outcome, Outcome::Refused(_));
         if let Outcome::Refused(why) = &outcome {
             head.push_str(&format!("reason: {why}\n"));
         }
-        let now = self.desktop.windows().await?;
-        let of_app = || now.iter().filter(|w| w.pid == window.pid);
-        if of_app().any(|w| before.iter().all(|b| b.window_id != w.window_id)) {
+        if opened {
             let list: Vec<_> = of_app()
                 .map(|w| serde_json::json!({ "window_id": w.window_id, "title": w.title }))
                 .collect();

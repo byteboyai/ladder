@@ -40,7 +40,11 @@ const FORBIDDEN: &[&str] = &[
 ];
 
 /// Own products: the id itself and everything under it (helper processes).
-const FORBIDDEN_FAMILIES: &[&str] = &["com.byteboy.dozer", "com.byteboy.ladder"];
+const FORBIDDEN_FAMILIES: &[&str] = &[
+    "com.byteboy.dozer",
+    "ai.byteboy.digger",
+    "com.byteboy.ladder",
+];
 
 pub fn is_forbidden(app: &AppIdentity) -> bool {
     // An app that cannot be named cannot be judged.
@@ -75,6 +79,7 @@ mod tests {
             "com.byteboy.dozer",
             "com.byteboy.dozer.cef-helper.gpu",
             "com.byteboy.ladder",
+            "ai.byteboy.digger",
             "COM.APPLE.TERMINAL",
         ] {
             assert!(is_forbidden(&app(id, "s")), "{id}");

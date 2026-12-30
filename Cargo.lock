@@ -1483,8 +1483,17 @@ dependencies = [
 name = "ladder"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
+ "core-graphics",
  "cua-driver-sdk",
+ "ladder-codesign",
+ "ladder-policy",
+ "ladder-proto",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "screencapturekit",
+ "serde",
+ "serde_json",
  "tokio",
 ]
 

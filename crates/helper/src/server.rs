@@ -1,0 +1,451 @@
+//! The daemon's connection handling.
+
+use std::{
+    os::unix::net::UnixStream as StdUnixStream,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+};
+
+use ladder_policy::{Approver, Gate};
+use ladder_proto::{Decoder, ErrorCode, Message, PROTOCOL_VERSION, Reply, Request, Role, encode};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream, unix::OwnedWriteHalf},
+    sync::mpsc,
+};
+
+use crate::tools::{Caller, Desktop, Failure, Tools, failure};
+
+pub struct Helper<D, A: Approver> {
+    tools: Tools<D, A>,
+    /// Is the peer a host allowed to take the Controller role?
+    is_controller: fn(&StdUnixStream) -> bool,
+    stopped: AtomicBool,
+    connections: AtomicU64,
+}
+
+impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
+    pub fn new(desktop: D, gate: Gate<A>, is_controller: fn(&StdUnixStream) -> bool) -> Self {
+        Self {
+            tools: Tools::new(desktop, gate),
+            is_controller,
+            stopped: AtomicBool::new(false),
+            connections: AtomicU64::new(1),
+        }
+    }
+
+    pub fn set_stopped(&self, stopped: bool) {
+        self.stopped.store(stopped, Ordering::SeqCst);
+    }
+}
+
+struct Session {
+    conn: u64,
+    role: Role,
+    client: String,
+    cwd: Option<String>,
+}
+
+pub async fn run<D: Desktop, A: Approver + 'static>(
+    listener: UnixListener,
+    helper: Arc<Helper<D, A>>,
+) {
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(serve(stream, helper.clone()));
+            }
+            Err(error) => {
+                eprintln!("ladder: accept failed: {error}");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        }
+    }
+}
+
+/// Requests are read while the current one is handled, so a caller that goes
+/// away cancels what it asked for, including a pending approval.
+async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Arc<Helper<D, A>>) {
+    // The peer is identified before anything it sends is looked at.
+    let Ok(stream) = stream.into_std() else {
+        return;
+    };
+    let trusted_host = (helper.is_controller)(&stream);
+    let Ok(stream) = UnixStream::from_std(stream) else {
+        return;
+    };
+    let (mut read, write) = stream.into_split();
+    let conn = helper.connections.fetch_add(1, Ordering::SeqCst);
+    let (sender, requests) = mpsc::channel(16);
+    let mut worker = tokio::spawn(handle(requests, write, helper.clone(), conn, trusted_host));
+    let reader = async {
+        let mut decoder = Decoder::new();
+        let mut chunk = [0; 8192];
+        loop {
+            match decoder.next() {
+                Ok(Some(Message::Request { id, body })) => {
+                    if sender.send((id, body)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Some(Message::Reply { .. })) | Err(_) => return,
+                Ok(None) => match read.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => decoder.push(&chunk[..n]),
+                },
+            }
+        }
+    };
+    tokio::select! {
+        () = reader => worker.abort(),
+        _ = &mut worker => {}
+    }
+    helper.tools.gate.drop_connection(conn);
+}
+
+async fn handle<D: Desktop, A: Approver + 'static>(
+    mut requests: mpsc::Receiver<(u64, Request)>,
+    mut write: OwnedWriteHalf,
+    helper: Arc<Helper<D, A>>,
+    conn: u64,
+    trusted_host: bool,
+) {
+    let mut session: Option<Session> = None;
+    while let Some((id, request)) = requests.recv().await {
+        let (reply, close) = match (&session, request) {
+            (
+                None,
+                Request::Hello {
+                    version,
+                    role,
+                    client_name,
+                    cwd,
+                },
+            ) => {
+                if version != PROTOCOL_VERSION {
+                    (error(failure(ErrorCode::Version)), true)
+                } else if role == Role::Controller && !trusted_host {
+                    (error(failure(ErrorCode::Forbidden)), true)
+                } else {
+                    session = Some(Session {
+                        conn,
+                        role,
+                        client: client_name,
+                        cwd,
+                    });
+                    let hello = Reply::Hello {
+                        version: PROTOCOL_VERSION,
+                        helper_version: env!("CARGO_PKG_VERSION").into(),
+                    };
+                    (hello, false)
+                }
+            }
+            // Anything before a successful hello, or a second hello, ends it.
+            (None, _) | (Some(_), Request::Hello { .. }) => {
+                (error(failure(ErrorCode::Version)), true)
+            }
+            (Some(session), request) => (answer(&helper, session, request).await, false),
+        };
+        let Ok(frame) = encode(&Message::Reply { id, body: reply }) else {
+            return;
+        };
+        if write.write_all(&frame).await.is_err() || close {
+            return;
+        }
+    }
+}
+
+async fn answer<D: Desktop, A: Approver + 'static>(
+    helper: &Helper<D, A>,
+    session: &Session,
+    request: Request,
+) -> Reply {
+    match request {
+        Request::Tool { name, args_json } => {
+            let caller = Caller {
+                conn: session.conn,
+                client: &session.client,
+                cwd: session.cwd.as_deref(),
+            };
+            let stopped = || helper.stopped.load(Ordering::SeqCst);
+            match helper.tools.call(caller, &name, &args_json, stopped).await {
+                Ok(output) => Reply::Tool(output),
+                Err(failure) => error(failure),
+            }
+        }
+        Request::PermissionStatus => {
+            let (accessibility, screen_recording) = helper.tools.desktop.permissions();
+            Reply::Permissions {
+                accessibility,
+                screen_recording,
+            }
+        }
+        Request::Stop | Request::Resume if session.role != Role::Controller => {
+            error(failure(ErrorCode::Forbidden))
+        }
+        Request::Stop => {
+            helper.set_stopped(true);
+            Reply::Ok
+        }
+        Request::Resume => {
+            helper.set_stopped(false);
+            Reply::Ok
+        }
+        Request::Hello { .. } => error(failure(ErrorCode::Version)),
+    }
+}
+
+fn error(failure: Failure) -> Reply {
+    Reply::Error {
+        code: failure.code,
+        message: failure.message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::Window;
+    use ladder_policy::{AppIdentity, ApprovalAsk, ApprovalChoice, TrustStore};
+    use ladder_proto::{Image, ToolOutput};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Clone)]
+    struct FakeDesktop(Arc<Mutex<Vec<Window>>>);
+
+    impl Desktop for FakeDesktop {
+        async fn windows(&self) -> Result<Vec<Window>, ErrorCode> {
+            Ok(self.0.lock().unwrap().clone())
+        }
+        async fn observe(&self, window: &Window, _max: u32) -> Result<ToolOutput, ErrorCode> {
+            Ok(ToolOutput {
+                text: window.title.clone(),
+                images: vec![Image {
+                    mime: "image/png".into(),
+                    base64: "AAAA".into(),
+                }],
+                is_error: false,
+            })
+        }
+        fn ready(&self) -> Result<(), ErrorCode> {
+            Ok(())
+        }
+        fn permissions(&self) -> (bool, bool) {
+            (true, true)
+        }
+    }
+
+    #[derive(Clone)]
+    struct Answer(ApprovalChoice, Arc<AtomicUsize>);
+
+    impl Approver for Answer {
+        async fn ask(&self, _ask: ApprovalAsk) -> ApprovalChoice {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            self.0
+        }
+    }
+
+    fn window(window_id: u32, bundle_id: &str) -> Window {
+        Window {
+            window_id,
+            pid: 1,
+            app: AppIdentity {
+                bundle_id: Some(bundle_id.into()),
+                signing: "s".into(),
+                name: bundle_id.into(),
+            },
+            title: format!("{bundle_id} window"),
+        }
+    }
+
+    struct Daemon {
+        path: std::path::PathBuf,
+        windows: Arc<Mutex<Vec<Window>>>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
+        let base = std::env::temp_dir().join(format!("ls-{}-{name}", std::process::id()));
+        let (path, trust) = (base.with_extension("sock"), base.with_extension("json"));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&trust);
+        let windows = Arc::new(Mutex::new(vec![
+            window(1, "com.a"),
+            window(2, "com.apple.Terminal"),
+        ]));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let helper = Helper::new(
+            FakeDesktop(windows.clone()),
+            Gate::new(TrustStore::load(trust), Answer(choice, asked.clone())),
+            if controller { |_| true } else { |_| false },
+        );
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::spawn(run(listener, Arc::new(helper)));
+        Daemon {
+            path,
+            windows,
+            asked,
+        }
+    }
+
+    struct Client {
+        stream: UnixStream,
+        decoder: Decoder,
+        id: u64,
+    }
+
+    impl Client {
+        async fn raw(daemon: &Daemon) -> Self {
+            Self {
+                stream: UnixStream::connect(&daemon.path).await.unwrap(),
+                decoder: Decoder::new(),
+                id: 0,
+            }
+        }
+
+        async fn connect(daemon: &Daemon, role: Role) -> Self {
+            let mut client = Self::raw(daemon).await;
+            let reply = client.call(hello(role, PROTOCOL_VERSION)).await;
+            assert!(matches!(reply, Reply::Hello { .. }), "{reply:?}");
+            client
+        }
+
+        async fn call(&mut self, body: Request) -> Reply {
+            self.id += 1;
+            let frame = encode(&Message::Request { id: self.id, body }).unwrap();
+            self.stream.write_all(&frame).await.unwrap();
+            let read = async {
+                loop {
+                    if let Some(Message::Reply { id, body }) = self.decoder.next().unwrap() {
+                        assert_eq!(id, self.id);
+                        return body;
+                    }
+                    let mut chunk = [0; 4096];
+                    let n = self.stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "daemon closed the connection");
+                    self.decoder.push(&chunk[..n]);
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), read)
+                .await
+                .expect("no reply")
+        }
+
+        async fn tool(&mut self, name: &str, args: &str) -> Reply {
+            self.call(Request::Tool {
+                name: name.into(),
+                args_json: args.into(),
+            })
+            .await
+        }
+    }
+
+    fn hello(role: Role, version: u32) -> Request {
+        Request::Hello {
+            version,
+            role,
+            client_name: "test".into(),
+            cwd: None,
+        }
+    }
+
+    fn code(reply: Reply) -> ErrorCode {
+        match reply {
+            Reply::Error { code, .. } => code,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    fn output(reply: Reply) -> ToolOutput {
+        match reply {
+            Reply::Tool(output) => output,
+            other => panic!("expected tool output, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn first_message_must_be_hello_with_matching_version() {
+        let d = daemon("hello", ApprovalChoice::Always, false);
+        let mut skipped = Client::raw(&d).await;
+        assert_eq!(
+            code(skipped.tool("computer_list_windows", "{}").await),
+            ErrorCode::Version
+        );
+        let mut old = Client::raw(&d).await;
+        let reply = old.call(hello(Role::Agent, PROTOCOL_VERSION + 1)).await;
+        assert_eq!(code(reply), ErrorCode::Version);
+    }
+
+    #[tokio::test]
+    async fn list_windows_omits_forbidden_apps() {
+        let d = daemon("list", ApprovalChoice::Always, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let text = output(client.tool("computer_list_windows", "{}").await).text;
+        assert!(text.contains("com.a"), "{text}");
+        assert!(!text.contains("Terminal"), "{text}");
+        assert_eq!(d.asked.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn observe_without_approval_returns_no_image() {
+        let d = daemon("deny", ApprovalChoice::Deny, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let reply = client.tool("computer_observe", r#"{"window_id":1}"#).await;
+        assert_eq!(code(reply), ErrorCode::Denied);
+        let reply = client.tool("computer_observe", r#"{"window_id":2}"#).await;
+        assert_eq!(code(reply), ErrorCode::Forbidden);
+        let reply = client.tool("computer_observe", r#"{"window_id":99}"#).await;
+        assert_eq!(code(reply), ErrorCode::NoSuchWindow);
+    }
+
+    #[tokio::test]
+    async fn observe_rechecks_the_window_owner() {
+        let d = daemon("owner", ApprovalChoice::ThisConnection, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        for _ in 0..2 {
+            let out = output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
+            assert_eq!(out.images.len(), 1);
+        }
+        assert_eq!(d.asked.load(Ordering::SeqCst), 1);
+        d.windows.lock().unwrap()[0] = window(1, "com.b");
+        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
+        assert_eq!(d.asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stop_refuses_tools_until_resume() {
+        let d = daemon("stop", ApprovalChoice::Always, true);
+        let mut agent = Client::connect(&d, Role::Agent).await;
+        let mut controller = Client::connect(&d, Role::Controller).await;
+        assert_eq!(controller.call(Request::Stop).await, Reply::Ok);
+        let reply = agent.tool("computer_list_windows", "{}").await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
+        assert_eq!(controller.call(Request::Resume).await, Reply::Ok);
+        output(agent.tool("computer_list_windows", "{}").await);
+    }
+
+    #[tokio::test]
+    async fn controller_role_from_unverified_peer_is_refused() {
+        let d = daemon("unverified", ApprovalChoice::Always, false);
+        let mut client = Client::raw(&d).await;
+        let reply = client.call(hello(Role::Controller, PROTOCOL_VERSION)).await;
+        assert_eq!(code(reply), ErrorCode::Forbidden);
+    }
+
+    #[tokio::test]
+    async fn agent_role_cannot_stop_or_resume() {
+        let d = daemon("agentstop", ApprovalChoice::Always, true);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        assert_eq!(code(client.call(Request::Stop).await), ErrorCode::Forbidden);
+        assert_eq!(
+            code(client.call(Request::Resume).await),
+            ErrorCode::Forbidden
+        );
+        output(client.tool("computer_list_windows", "{}").await);
+    }
+}

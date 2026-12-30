@@ -10,7 +10,16 @@ path = "src/main.rs"
 
 [dependencies]
 tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ladder-policy = { path = "../policy" }
+ladder-proto = { path = "../proto" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "abd063bfc1bab35bd52d8d76e760bc66746fb4f7" }
 screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }
+core-foundation = "0.10"
+core-graphics = "0.24"
+ladder-codesign = { path = "../codesign" }
+objc2-app-kit = { version = "0.3", features = ["NSRunningApplication"] }
+objc2-foundation = { version = "0.3", features = ["NSString", "NSURL"] }

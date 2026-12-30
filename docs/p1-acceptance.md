@@ -25,6 +25,10 @@ for TextEdit, was approved in the window and read the document. The
 accessibility tree also carried the app's top-level menu bar titles (not menu
 contents).
 
+Opening the app (as a double click does) keeps it running in the menu bar. The
+log recorded the request, the question, the click and its source, and the
+result, without window titles or contents.
+
 ## Synthetic clicks on the approval window
 
 A real mouse click is accepted. Ignored: accessibility press, background

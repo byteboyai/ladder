@@ -1,7 +1,7 @@
 # Ladder AI Helper
 
-Part of the ByteBoy family. A macOS menu-bar helper that lets AI agents see (and,
-later, operate) the apps you approve. Usable on its own through MCP; Dozer is one
+Part of the ByteBoy family. A macOS menu-bar helper that lets AI agents see and operate
+the apps you approve. Usable on its own through MCP; Dozer is one
 client of it.
 
 Status: early development.
@@ -26,9 +26,16 @@ app; grant it Accessibility and Screen Recording in System Settings.
 
 ## Security
 
-- Every app is approved by you, in the helper's window, per connection.
+- Every app is approved by you, in the helper's window, per connection. Looking
+  and operating are asked separately.
+- Once you allow operating an app, what happens inside it (sending, deleting) is
+  not asked again. An app with a built-in terminal can then run commands; Finder
+  can move and delete files.
+- Only the approved window is acted on. Menu bars are hidden, only a few
+  shortcuts are allowed (none for the clipboard, quitting or closing), and
+  nothing is typed into password fields.
 - Terminals, password managers, System Settings, Dozer, Digger and the helper
-  itself can never be viewed.
+  itself can never be viewed or operated.
 - "Stop all" in the menu bar refuses everything until "resume".
 - What an agent sees is sent wherever that agent sends it.
 
@@ -37,4 +44,9 @@ What was asked and answered is logged to
 `~/Library/Application Support/Ladder AI Helper/logs/helper.log` (no
 screenshots, window contents or titles).
 
-See `docs/p1-acceptance.md` for what was tested and the known limits.
+Tools: `computer_list_windows`, `computer_open_app`, `computer_observe`,
+`computer_click`, `computer_type`, `computer_press_key`, `computer_scroll`,
+`computer_drag`.
+
+See `docs/p1-acceptance.md` and `docs/p2-acceptance.md` for what was tested and
+the known limits.

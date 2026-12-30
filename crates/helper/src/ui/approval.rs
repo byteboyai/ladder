@@ -205,7 +205,8 @@ fn show(
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
         rect(0.0, 0.0, 440.0, 310.0),
-        NSWindowStyleMask::Titled,
+        // Answering it must not take the front from whatever the user is in.
+        NSWindowStyleMask::Titled | NSWindowStyleMask::NonactivatingPanel,
         NSBackingStoreType::Buffered,
         false,
     );

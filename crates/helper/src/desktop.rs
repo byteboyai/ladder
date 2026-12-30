@@ -103,24 +103,31 @@ fn driver_args(window: &Window, session: &str, action: &Action) -> (&'static str
     (name, args)
 }
 
-/// What the driver says came of it. Only the refusal's code is kept: its
+/// What the driver says came of it. It is refused only when the driver says
+/// nothing happened; an error after input went out is merely unverified, so
+/// that it is looked at rather than repeated. Only the code is kept: the
 /// message can quote the app's menus and titles.
 fn outcome_of(structured_json: Option<&str>, is_error: bool) -> Outcome {
     let said: Value = structured_json
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
     let effect = said["effect"].as_str();
-    if is_error || effect == Some("refused") {
-        let code = said["refusal"]["code"]
-            .as_str()
-            .or_else(|| said["code"].as_str())
-            .unwrap_or("driver_error");
-        return Outcome::Refused(code.to_owned());
+    let nothing_happened =
+        said["status"].as_str() == Some("refused") || matches!(effect, Some("refused" | "none"));
+    if nothing_happened {
+        return Outcome::Refused(code_of(&said).to_owned());
     }
     match effect {
-        Some("confirmed") => Outcome::Confirmed,
+        Some("confirmed") if !is_error => Outcome::Confirmed,
         _ => Outcome::Unverified,
     }
+}
+
+fn code_of(said: &Value) -> &str {
+    said["refusal"]["code"]
+        .as_str()
+        .or_else(|| said["code"].as_str())
+        .unwrap_or("driver_error")
 }
 
 /// A row of the driver's `list_windows`.
@@ -291,14 +298,20 @@ impl Desktop for CuaDesktop {
             "max_image_dimension": MAX_IMAGE_DIMENSION,
         });
         let result = self.call("get_window_state", args).await?;
-        if result.is_error {
-            return Err(ErrorCode::Driver);
-        }
-        let mut seen = result
+        let said: Value = result
             .structured_json
             .as_deref()
-            .and_then(parse_state)
-            .ok_or(ErrorCode::Driver)?;
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        let state = result.structured_json.as_deref().and_then(parse_state);
+        let Some(mut seen) = state.filter(|_| !result.is_error) else {
+            // The code only: messages can quote titles.
+            journal::record(&format!(
+                "driver get_window_state gave nothing usable: {}",
+                code_of(&said)
+            ));
+            return Err(ErrorCode::Driver);
+        };
         seen.images = result
             .images
             .into_iter()
@@ -543,6 +556,11 @@ mod tests {
             outcome_of(Some(menu), true),
             refused("menu_path_unavailable")
         );
-        assert_eq!(outcome_of(None, true), refused("driver_error"));
+        // Sent, then an error: repeating it could do it twice.
+        let uncertain = r#"{"code":"operation_failed","effect":"uncertain","status":"failed"}"#;
+        assert_eq!(outcome_of(Some(uncertain), true), Outcome::Unverified);
+        assert_eq!(outcome_of(None, true), Outcome::Unverified);
+        let nothing = r#"{"code":"operation_failed","effect":"none","status":"failed"}"#;
+        assert_eq!(outcome_of(Some(nothing), true), refused("operation_failed"));
     }
 }

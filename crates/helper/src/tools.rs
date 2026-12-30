@@ -103,10 +103,17 @@ pub struct Observation {
 pub(crate) fn describe(window_id: u32, seen: Observation) -> (ToolOutput, Snapshot) {
     let (tree, snapshot) = tree::window_only(&seen.tree, seen.width, seen.height);
     let mut text = format!(
-        "window_id={window_id} size={}x{}\nTo act on row [N] pass element \"{}:N\"; x and y \
-         are pixels of this screenshot.\n",
-        seen.width, seen.height, seen.snapshot_id
+        "window_id={window_id} size={}x{}\n",
+        seen.width, seen.height
     );
+    match seen.snapshot_id.as_str() {
+        "" => text.push_str(
+            "This window's controls cannot be read; act by x and y, pixels of this screenshot.\n",
+        ),
+        id => text.push_str(&format!(
+            "To act on row [N] pass element \"{id}:N\"; x and y are pixels of this screenshot.\n"
+        )),
+    }
     if seen.truncated {
         text.push_str("The list of controls was cut short; raise max_elements to see more.\n");
     }
@@ -416,5 +423,28 @@ fn list(windows: &[Window]) -> ToolOutput {
         text: serde_json::json!({ "windows": rows }).to_string(),
         images: Vec::new(),
         is_error: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_without_controls_says_to_act_by_position() {
+        let seen = Observation {
+            tree: String::new(),
+            snapshot_id: String::new(),
+            width: 10,
+            height: 20,
+            truncated: false,
+            images: Vec::new(),
+        };
+        let text = describe(5, seen).0.text;
+        assert!(
+            text.contains("cannot be read") && text.contains("x and y"),
+            "{text}"
+        );
+        assert!(!text.contains(":N"), "{text}");
     }
 }

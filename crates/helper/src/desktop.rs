@@ -188,6 +188,8 @@ fn parse_state(structured_json: &str) -> Option<Observation> {
     #[derive(serde::Deserialize)]
     struct State {
         tree_markdown: String,
+        /// Absent when the controls cannot be read.
+        #[serde(default)]
         snapshot_id: String,
         #[serde(default)]
         screenshot_width: u32,
@@ -431,6 +433,17 @@ mod tests {
         let windows = parse_windows(json).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!((windows[0].window_id, windows[0].size), (1, (300, 201)));
+    }
+
+    #[test]
+    fn a_window_whose_controls_cannot_be_read_still_has_its_screenshot() {
+        // What an app-modal alert gave on 2026-12-30: no snapshot id.
+        let json = r#"{"tree_markdown":"","screenshot_width":820,"screenshot_height":652}"#;
+        let seen = parse_state(json).unwrap();
+        assert_eq!((seen.width, seen.height), (820, 652));
+        assert_eq!(seen.snapshot_id, "");
+        // Without a tree at all it is still not an observation.
+        assert!(parse_state(r#"{"screenshot_width":1}"#).is_none());
     }
 
     #[test]

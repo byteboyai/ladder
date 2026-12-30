@@ -26,6 +26,8 @@ type OSStatus = i32;
 const SIGNING_INFORMATION: u32 = 1 << 1;
 /// `CS_RUNTIME`: signed with the hardened runtime.
 const CS_RUNTIME: i64 = 0x0001_0000;
+/// `kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate`.
+const WHOLE_APP: u32 = 1 | 1 << 3 | 1 << 4;
 const SOL_LOCAL: libc::c_int = 0;
 const LOCAL_PEERTOKEN: libc::c_int = 0x006;
 
@@ -87,6 +89,10 @@ fn copy(call: impl FnOnce(*mut CFTypeRef) -> OSStatus) -> Result<CFType, PeerErr
 
 fn signing_information(code: &CFType) -> Result<CFDictionary<CFString, CFType>, PeerError> {
     let static_code = copy(|out| unsafe { SecCodeCopyStaticCode(code.as_CFTypeRef(), 0, out) })?;
+    static_information(&static_code)
+}
+
+fn static_information(static_code: &CFType) -> Result<CFDictionary<CFString, CFType>, PeerError> {
     let mut info: CFDictionaryRef = ptr::null();
     let status = unsafe {
         SecCodeCopySigningInformation(static_code.as_CFTypeRef(), SIGNING_INFORMATION, &mut info)
@@ -128,6 +134,61 @@ fn own_leaf() -> Result<[u8; 20], PeerError> {
 
 /// The kernel's identity of the process at the other end; unlike a pid it
 /// cannot be reused by another process.
+fn requirement_of_ours(identifier: &str, leaf: &[u8; 20]) -> Result<CFType, PeerError> {
+    let text = CFString::new(&requirement_for(identifier, leaf));
+    copy(|out| unsafe { SecRequirementCreateWithString(text.as_concrete_TypeRef(), 0, out) })
+}
+
+fn require_hardened_runtime(
+    info: &CFDictionary<CFString, CFType>,
+    identifier: &str,
+) -> Result<(), PeerError> {
+    // SAFETY: a constant string exported by Security.framework.
+    let key = unsafe { CFString::wrap_under_get_rule(kSecCodeInfoFlags) };
+    let flags = info
+        .find(&key)
+        .and_then(|value| value.downcast::<CFNumber>())
+        .and_then(|number| number.to_i64())
+        .unwrap_or(0);
+    if flags & CS_RUNTIME == 0 {
+        return Err(PeerError::Rejected(format!(
+            "{identifier} is not using the hardened runtime"
+        )));
+    }
+    Ok(())
+}
+
+fn static_code_at(path: &Path) -> Result<CFType, PeerError> {
+    let url = CFURL::from_path(path, path.is_dir())
+        .ok_or_else(|| PeerError::Os("not a usable path".into()))?;
+    copy(|out| unsafe { SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), 0, out) })
+}
+
+/// Accepts the app at `path` only if it is `identifier`, unchanged since it was
+/// signed with our certificate, with the hardened runtime. For a host about to
+/// launch it.
+pub fn verify_at(path: &Path, identifier: &str) -> Result<(), PeerError> {
+    verify_signed(path, identifier, &own_leaf()?)
+}
+
+pub(crate) fn verify_signed(
+    path: &Path,
+    identifier: &str,
+    leaf: &[u8; 20],
+) -> Result<(), PeerError> {
+    let requirement = requirement_of_ours(identifier, leaf)?;
+    let code = static_code_at(path)?;
+    let status = unsafe {
+        SecStaticCodeCheckValidity(code.as_CFTypeRef(), WHOLE_APP, requirement.as_CFTypeRef())
+    };
+    if status != 0 {
+        return Err(PeerError::Rejected(format!(
+            "not {identifier} signed by us (Security error {status})"
+        )));
+    }
+    require_hardened_runtime(&static_information(&code)?, identifier)
+}
+
 fn audit_token(stream: &UnixStream) -> Result<[u8; 32], PeerError> {
     let mut token = [0u8; 32];
     let mut len = token.len() as libc::socklen_t;
@@ -149,10 +210,7 @@ fn audit_token(stream: &UnixStream) -> Result<[u8; 32], PeerError> {
 /// Accepts the peer only if it is `identifier`, signed with our certificate,
 /// with the hardened runtime (so nothing can be injected into it).
 pub fn verify_peer(stream: &UnixStream, identifier: &str) -> Result<(), PeerError> {
-    let text = requirement_for(identifier, &own_leaf()?);
-    let text = CFString::new(&text);
-    let requirement =
-        copy(|out| unsafe { SecRequirementCreateWithString(text.as_concrete_TypeRef(), 0, out) })?;
+    let requirement = requirement_of_ours(identifier, &own_leaf()?)?;
 
     let token = CFData::from_buffer(&audit_token(stream)?);
     // SAFETY: a constant string exported by Security.framework.
@@ -169,20 +227,7 @@ pub fn verify_peer(stream: &UnixStream, identifier: &str) -> Result<(), PeerErro
             "not {identifier} signed by us (Security error {status})"
         )));
     }
-    let info = signing_information(&peer)?;
-    // SAFETY: a constant string exported by Security.framework.
-    let key = unsafe { CFString::wrap_under_get_rule(kSecCodeInfoFlags) };
-    let flags = info
-        .find(&key)
-        .and_then(|value| value.downcast::<CFNumber>())
-        .and_then(|number| number.to_i64())
-        .unwrap_or(0);
-    if flags & CS_RUNTIME == 0 {
-        return Err(PeerError::Rejected(format!(
-            "{identifier} is not using the hardened runtime"
-        )));
-    }
-    Ok(())
+    require_hardened_runtime(&signing_information(&peer)?, identifier)
 }
 
 /// The designated requirement of the running process: stable across updates for
@@ -210,10 +255,7 @@ pub fn signing_identity_of(pid: i32) -> Result<String, PeerError> {
 /// The same identity read from an app on disk, before it is launched. Its
 /// files must match their signature and satisfy what it claims to be.
 pub fn signing_identity_at(path: &Path) -> Result<String, PeerError> {
-    let url = CFURL::from_path(path, path.is_dir())
-        .ok_or_else(|| PeerError::Os("not a usable path".into()))?;
-    let static_code =
-        copy(|out| unsafe { SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), 0, out) })?;
+    let static_code = static_code_at(path)?;
     let requirement = designated_requirement(&static_code)?;
     let status = unsafe {
         SecStaticCodeCheckValidity(static_code.as_CFTypeRef(), 0, requirement.as_CFTypeRef())

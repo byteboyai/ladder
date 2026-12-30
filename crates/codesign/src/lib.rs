@@ -28,13 +28,18 @@ pub fn requirement_for(identifier: &str, leaf_sha1: &[u8; 20]) -> String {
 mod macos;
 
 #[cfg(target_os = "macos")]
-pub use macos::{signing_identity_at, signing_identity_of, verify_peer};
+pub use macos::{signing_identity_at, signing_identity_of, verify_at, verify_peer};
 
 #[cfg(not(target_os = "macos"))]
 pub fn verify_peer(
     _stream: &std::os::unix::net::UnixStream,
     _identifier: &str,
 ) -> Result<(), PeerError> {
+    Err(PeerError::Unsupported)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn verify_at(_path: &std::path::Path, _identifier: &str) -> Result<(), PeerError> {
     Err(PeerError::Unsupported)
 }
 
@@ -145,6 +150,31 @@ mod tests {
         child.wait().unwrap();
         assert!(running.is_ok(), "{running:?}");
         assert_eq!(running, on_disk);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_at_needs_a_signed_self() {
+        let (mut child, path) = sleeper_at("unsigned-self", None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(
+            verify_at(&path, "com.byteboy.ladder"),
+            Err(PeerError::SelfNotSigned)
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ad_hoc_app_is_not_one_of_ours() {
+        let (mut child, path) = sleeper_at("ad-hoc", None);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let verdict = macos::verify_signed(&path, "ad-hoc", &[1; 20]);
+        assert!(
+            matches!(verdict, Err(PeerError::Rejected(_))),
+            "{verdict:?}"
+        );
     }
 
     #[cfg(target_os = "macos")]

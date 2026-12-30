@@ -21,5 +21,8 @@ screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }
 core-foundation = "0.10"
 core-graphics = "0.24"
 ladder-codesign = { path = "../codesign" }
-objc2-app-kit = { version = "0.3", features = ["NSRunningApplication"] }
-objc2-foundation = { version = "0.3", features = ["NSString", "NSURL"] }
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-app-kit = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"

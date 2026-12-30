@@ -3,12 +3,12 @@
 use std::{
     os::unix::net::UnixStream as StdUnixStream,
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
-use ladder_policy::{Approver, Gate};
+use ladder_policy::{AppIdentity, Approver, Gate};
 use ladder_proto::{Decoder, ErrorCode, Message, PROTOCOL_VERSION, Reply, Request, Role, encode};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -16,7 +16,10 @@ use tokio::{
     sync::mpsc,
 };
 
-use crate::tools::{Caller, Desktop, Failure, Tools, failure};
+use crate::{
+    tools::{Caller, Desktop, Failure, Tools, failure},
+    ui::menu::MenuModel,
+};
 
 pub struct Helper<D, A: Approver> {
     tools: Tools<D, A>,
@@ -35,9 +38,27 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
             connections: AtomicU64::new(1),
         }
     }
+}
 
-    pub fn set_stopped(&self, stopped: bool) {
+impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
+    fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+    fn set_stopped(&self, stopped: bool) {
         self.stopped.store(stopped, Ordering::SeqCst);
+    }
+    fn trusted(&self) -> Vec<AppIdentity> {
+        let trust = self.tools.gate.trust().lock();
+        trust.unwrap_or_else(PoisonError::into_inner).entries()
+    }
+    fn revoke(&self, app: &AppIdentity) {
+        let trust = self.tools.gate.trust().lock();
+        if let Err(error) = trust.unwrap_or_else(PoisonError::into_inner).revoke(app) {
+            eprintln!("ladder: could not revoke trust: {error}");
+        }
+    }
+    fn permissions(&self) -> (bool, bool) {
+        self.tools.desktop.permissions()
     }
 }
 
@@ -267,6 +288,7 @@ mod tests {
         path: std::path::PathBuf,
         windows: Arc<Mutex<Vec<Window>>>,
         asked: Arc<AtomicUsize>,
+        menu: Arc<dyn MenuModel>,
     }
 
     fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
@@ -285,11 +307,14 @@ mod tests {
             if controller { |_| true } else { |_| false },
         );
         let listener = UnixListener::bind(&path).unwrap();
-        tokio::spawn(run(listener, Arc::new(helper)));
+        let helper = Arc::new(helper);
+        let menu = helper.clone();
+        tokio::spawn(run(listener, helper));
         Daemon {
             path,
             windows,
             asked,
+            menu,
         }
     }
 
@@ -435,6 +460,23 @@ mod tests {
         let mut client = Client::raw(&d).await;
         let reply = client.call(hello(Role::Controller, PROTOCOL_VERSION)).await;
         assert_eq!(code(reply), ErrorCode::Forbidden);
+    }
+
+    #[tokio::test]
+    async fn menu_stop_and_revoke_apply_to_connected_agents() {
+        let d = daemon("menu", ApprovalChoice::Always, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
+        let trusted = d.menu.trusted();
+        assert_eq!(trusted.len(), 1);
+        d.menu.revoke(&trusted[0]);
+        assert!(d.menu.trusted().is_empty());
+        output(client.tool("computer_observe", r#"{"window_id":1}"#).await);
+        assert_eq!(d.asked.load(Ordering::SeqCst), 2);
+        d.menu.set_stopped(true);
+        assert!(d.menu.stopped());
+        let reply = client.tool("computer_list_windows", "{}").await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
     }
 
     #[tokio::test]

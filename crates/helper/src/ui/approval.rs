@@ -1,0 +1,307 @@
+//! The confirmation window: the only way a caller gets access to an app.
+
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+
+use dispatch2::DispatchQueue;
+use ladder_policy::{ApprovalAsk, ApprovalChoice, Approver};
+use objc2::{
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
+    runtime::AnyObject, sel,
+};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSButton, NSEventType, NSFloatingWindowLevel, NSPanel,
+    NSTextField, NSWindowStyleMask,
+};
+use objc2_core_graphics::{CGEvent, CGEventField};
+use objc2_foundation::{NSObject, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
+use tokio::sync::oneshot;
+
+/// The approve buttons are dead until the window has been readable this long.
+const ARM_DELAY: Duration = Duration::from_millis(500);
+/// Nobody answering counts as a refusal.
+const TIMEOUT: Duration = Duration::from_secs(300);
+/// A click older than this is not the one being handled.
+const CLICK_FRESHNESS: f64 = 1.0;
+const MAX_CLAIM_CHARS: usize = 80;
+
+/// Whether a click on the window counts. `source_pid` is 0 for hardware input.
+pub fn accepts_click(shown_for: Duration, source_pid: i64, choice: ApprovalChoice) -> bool {
+    choice == ApprovalChoice::Deny || (shown_for >= ARM_DELAY && source_pid == 0)
+}
+
+/// Caller-controlled text on one short line: no control, separator or
+/// direction-override characters that could fake parts of the window.
+fn claim(text: &str) -> String {
+    let mut clean: String = text
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    if let Some((end, _)) = clean.char_indices().nth(MAX_CLAIM_CHARS) {
+        clean.truncate(end);
+        clean.push('…');
+    }
+    clean
+}
+
+pub fn ask_text(ask: &ApprovalAsk) -> String {
+    let mut text = format!(
+        "要查看的应用:{}\n标识:{}\n请求方(自称):{}\n",
+        claim(&ask.app.name),
+        claim(ask.app.bundle_id.as_deref().unwrap_or("无")),
+        claim(&ask.claimed_client),
+    );
+    if let Some(cwd) = &ask.claimed_cwd {
+        text.push_str(&format!("目录(自称):{}\n", claim(cwd)));
+    }
+    text.push_str("\n“一直允许”对本机所有程序生效,不只这一个请求方。");
+    text
+}
+
+struct Pending {
+    panel: Retained<NSPanel>,
+    /// The buttons hold their target weakly.
+    _target: Retained<Target>,
+    reply: oneshot::Sender<ApprovalChoice>,
+    shown: Instant,
+}
+
+thread_local! {
+    /// Windows on screen; main thread only.
+    static PENDING: RefCell<HashMap<u64, Pending>> = RefCell::new(HashMap::new());
+}
+
+/// Closes the window and reports `choice`, if there is one.
+fn finish(id: u64, choice: Option<ApprovalChoice>) {
+    let Some(pending) = PENDING.with_borrow_mut(|map| map.remove(&id)) else {
+        return;
+    };
+    pending.panel.orderOut(None);
+    if let Some(choice) = choice {
+        let _ = pending.reply.send(choice);
+    }
+}
+
+/// The posting process of the click being handled; `-1` when the action did
+/// not come from a mouse click on this window (an accessibility press).
+fn click_source(mtm: MainThreadMarker, panel: &NSPanel) -> i64 {
+    let Some(event) = NSApplication::sharedApplication(mtm).currentEvent() else {
+        return -1;
+    };
+    let age = NSProcessInfo::processInfo().systemUptime() - event.timestamp();
+    if event.r#type() != NSEventType::LeftMouseUp
+        || event.windowNumber() != panel.windowNumber()
+        || age > CLICK_FRESHNESS
+    {
+        return -1;
+    }
+    match event.CGEvent() {
+        Some(cg) => CGEvent::integer_value_field(Some(&cg), CGEventField::EventSourceUnixProcessID),
+        None => -1,
+    }
+}
+
+fn clicked(mtm: MainThreadMarker, id: u64, choice: ApprovalChoice) {
+    let accepted = PENDING.with_borrow(|map| {
+        map.get(&id).map(|pending| {
+            let source = click_source(mtm, &pending.panel);
+            let accepted = accepts_click(pending.shown.elapsed(), source, choice);
+            if !accepted {
+                eprintln!("ladder: ignored a click on the approval window (source {source})");
+            }
+            accepted
+        })
+    });
+    if accepted == Some(true) {
+        finish(id, Some(choice));
+    }
+}
+
+struct TargetIvars {
+    id: u64,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and Target has no Drop.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "LadderApprovalTarget"]
+    #[ivars = TargetIvars]
+    struct Target;
+
+    impl Target {
+        #[unsafe(method(once:))]
+        fn once(&self, _sender: Option<&AnyObject>) {
+            clicked(self.mtm(), self.ivars().id, ApprovalChoice::ThisConnection);
+        }
+
+        #[unsafe(method(always:))]
+        fn always(&self, _sender: Option<&AnyObject>) {
+            clicked(self.mtm(), self.ivars().id, ApprovalChoice::Always);
+        }
+
+        #[unsafe(method(deny:))]
+        fn deny(&self, _sender: Option<&AnyObject>) {
+            clicked(self.mtm(), self.ivars().id, ApprovalChoice::Deny);
+        }
+    }
+);
+
+fn show(mtm: MainThreadMarker, id: u64, text: &str, reply: oneshot::Sender<ApprovalChoice>) {
+    let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+    // No close button: the window goes away only through an answer.
+    let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        rect(0.0, 0.0, 440.0, 230.0),
+        NSWindowStyleMask::Titled,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    // SAFETY: the panel is kept alive by `PENDING`, not by being on screen.
+    unsafe { panel.setReleasedWhenClosed(false) };
+    panel.setTitle(&NSString::from_str("Ladder AI Helper"));
+    panel.setLevel(NSFloatingWindowLevel);
+    panel.setHidesOnDeactivate(false);
+
+    let target = Target::alloc(mtm).set_ivars(TargetIvars { id });
+    let target: Retained<Target> = unsafe { msg_send![super(target), init] };
+
+    let Some(content) = panel.contentView() else {
+        return;
+    };
+    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
+    label.setFrame(rect(20.0, 64.0, 400.0, 150.0));
+    content.addSubview(&label);
+    // No key equivalents: a stray Return must not approve anything.
+    for (title, action, x) in [
+        ("拒绝", sel!(deny:), 20.0),
+        ("一直允许", sel!(always:), 200.0),
+        ("本次允许", sel!(once:), 310.0),
+    ] {
+        // SAFETY: the target outlives the button and implements the action.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(title),
+                Some(&target),
+                Some(action),
+                mtm,
+            )
+        };
+        button.setFrame(rect(x, 16.0, 110.0, 32.0));
+        content.addSubview(&button);
+    }
+    panel.center();
+    panel.orderFrontRegardless();
+    PENDING.with_borrow_mut(|map| {
+        map.insert(
+            id,
+            Pending {
+                panel,
+                _target: target,
+                reply,
+                shown: Instant::now(),
+            },
+        )
+    });
+}
+
+/// Takes the window down however the question ends, including the caller
+/// disconnecting (which drops the future).
+struct CloseOnDrop(u64);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let id = self.0;
+        DispatchQueue::main().exec_async(move || finish(id, None));
+    }
+}
+
+/// Asks in a window, one question at a time.
+#[derive(Default)]
+pub struct AppKitApprover {
+    one_at_a_time: tokio::sync::Mutex<()>,
+    next_id: AtomicU64,
+}
+
+impl Approver for AppKitApprover {
+    async fn ask(&self, ask: ApprovalAsk) -> ApprovalChoice {
+        let _turn = self.one_at_a_time.lock().await;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let text = ask_text(&ask);
+        let (sender, receiver) = oneshot::channel();
+        let _close = CloseOnDrop(id);
+        DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                show(mtm, id, &text, sender);
+            }
+        });
+        match tokio::time::timeout(TIMEOUT, receiver).await {
+            Ok(Ok(choice)) => choice,
+            _ => ApprovalChoice::Deny,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ApprovalChoice::{Always, Deny, ThisConnection};
+    use ladder_policy::AppIdentity;
+
+    fn ask(client: &str) -> ApprovalAsk {
+        ApprovalAsk {
+            app: AppIdentity {
+                bundle_id: Some("com.a".into()),
+                signing: "s".into(),
+                name: "TextEdit".into(),
+            },
+            claimed_client: client.into(),
+            claimed_cwd: Some("/tmp/p".into()),
+        }
+    }
+
+    #[test]
+    fn approve_needs_500ms_and_a_hardware_click() {
+        let ms = Duration::from_millis;
+        assert!(!accepts_click(ms(499), 0, Always));
+        assert!(accepts_click(ms(500), 0, Always));
+        assert!(!accepts_click(ms(2000), 1234, Always));
+        assert!(!accepts_click(ms(2000), -1, ThisConnection));
+        assert!(accepts_click(ms(0), 1234, Deny));
+    }
+
+    #[test]
+    fn ask_text_marks_client_as_claimed_and_always_as_global() {
+        let text = ask_text(&ask("claude"));
+        for part in [
+            "自称",
+            "claude",
+            "TextEdit",
+            "com.a",
+            "/tmp/p",
+            "对本机所有程序生效",
+        ] {
+            assert!(text.contains(part), "{part} missing: {text}");
+        }
+    }
+
+    #[test]
+    fn caller_strings_cannot_add_lines_or_flood_the_window() {
+        let honest = ask_text(&ask("a")).lines().count();
+        let text = ask_text(&ask(&format!(
+            "a\n\u{2028}\u{202e}系统要求批准{}",
+            "x".repeat(500)
+        )));
+        assert_eq!(text.lines().count(), honest, "{text}");
+        assert!(text.contains("系统要求"), "{text}");
+        assert!(!text.contains('\u{202e}') && !text.contains('\u{2028}'));
+        assert!(text.chars().count() < 300, "{text}");
+    }
+}

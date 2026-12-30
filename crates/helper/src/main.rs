@@ -1,4 +1,5 @@
 mod desktop;
+mod mcp;
 mod paths;
 mod permissions;
 mod server;
@@ -79,15 +80,25 @@ fn approval_demo() -> Result<(), String> {
     Ok(())
 }
 
+/// Asks nothing of the system itself; `serve` does that.
+fn mcp_proxy() -> Result<(), String> {
+    let socket = paths::state_dir()
+        .map_err(|e| e.to_string())?
+        .join("helper.sock");
+    let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
+    runtime.block_on(mcp::run(mcp::Proxy::new(socket, mcp::launch_own_bundle)))
+}
+
 fn main() -> ExitCode {
     // The driver must not phone home. Set before any thread exists.
     // SAFETY: the process is still single-threaded.
     unsafe { std::env::set_var("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false") };
     let result = match std::env::args().nth(1).as_deref() {
         Some("serve") => serve(),
+        Some("mcp") => mcp_proxy(),
         #[cfg(debug_assertions)]
         Some("approval-demo") => approval_demo(),
-        _ => Err("usage: ladder serve".into()),
+        _ => Err("usage: ladder serve | mcp".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

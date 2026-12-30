@@ -1,0 +1,16 @@
+[package]
+name = "ladder"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ladder"
+path = "src/main.rs"
+
+[dependencies]
+tokio.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "abd063bfc1bab35bd52d8d76e760bc66746fb4f7" }
+screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }

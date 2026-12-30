@@ -145,7 +145,7 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
                         return;
                     }
                 }
-                Ok(Some(Message::Reply { .. })) | Err(_) => return,
+                Ok(Some(Message::Reply { .. } | Message::Event { .. })) | Err(_) => return,
                 Ok(None) => match read.read(&mut chunk).await {
                     Ok(0) | Err(_) => return,
                     Ok(n) => decoder.push(&chunk[..n]),
@@ -265,7 +265,15 @@ async fn answer<D: Desktop, A: Approver + 'static>(
                 screen_recording,
             }
         }
-        Request::Stop | Request::Resume if session.role != Role::Controller => {
+        Request::Stop
+        | Request::Resume
+        | Request::Subscribe
+        | Request::Watch { .. }
+        | Request::Unwatch
+        | Request::Show { .. }
+        | Request::Quit
+            if session.role != Role::Controller =>
+        {
             error(failure(ErrorCode::Forbidden))
         }
         Request::Stop => {
@@ -276,6 +284,12 @@ async fn answer<D: Desktop, A: Approver + 'static>(
             MenuModel::set_stopped(helper, false);
             Reply::Ok
         }
+        // Not served yet.
+        Request::Subscribe
+        | Request::Watch { .. }
+        | Request::Unwatch
+        | Request::Show { .. }
+        | Request::Quit => error(failure(ErrorCode::Internal)),
         Request::Hello { .. } => error(failure(ErrorCode::Version)),
     }
 }

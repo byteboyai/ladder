@@ -100,6 +100,64 @@ mod tests {
     }
 
     #[test]
+    fn events_round_trip() {
+        use crate::{Activity, Event, Frame, NoFrames, Status, WindowInfo};
+        let events = [
+            Event::Status(Status {
+                stopped: true,
+                accessibility: true,
+                screen_recording: false,
+                asking: true,
+            }),
+            Event::Windows(vec![WindowInfo {
+                window_id: 3,
+                app: "A".into(),
+                bundle_id: "com.a".into(),
+                title: "Doc".into(),
+            }]),
+            Event::Activity(Activity {
+                seq: 1,
+                at_ms: 2,
+                client: "c".into(),
+                app: "A".into(),
+                window_id: Some(3),
+                tool: "computer_click".into(),
+                outcome: "unverified".into(),
+                at_permille: Some((500, 250)),
+            }),
+            Event::Frame(Frame {
+                window_id: 3,
+                seq: 4,
+                width: 10,
+                height: 20,
+                jpeg_base64: "AAAA".into(),
+            }),
+            Event::NoFrames {
+                window_id: 3,
+                reason: NoFrames::NotApproved,
+            },
+        ];
+        let mut decoder = Decoder::new();
+        for body in events {
+            let message = Message::Event { body };
+            decoder.push(&encode(&message).unwrap());
+            assert_eq!(decoder.next().unwrap(), Some(message));
+        }
+    }
+
+    #[test]
+    fn old_requests_encode_as_before() {
+        let message = Message::Request {
+            id: 1,
+            body: Request::Stop,
+        };
+        assert_eq!(
+            &encode(&message).unwrap()[5..],
+            br#"{"Request":{"id":1,"body":"Stop"}}"#
+        );
+    }
+
+    #[test]
     fn rejects_oversized_length_without_buffering() {
         let mut decoder = Decoder::new();
         decoder.push(&((MAX_MESSAGE_LEN + 1) as u32).to_be_bytes());

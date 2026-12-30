@@ -193,6 +193,8 @@ impl Connection {
         loop {
             match self.decoder.next().map_err(|e| format!("{e:?}"))? {
                 Some(Message::Reply { id, body }) if id == self.next_id => return Ok(body),
+                // Only a controller is sent these; skip rather than fail.
+                Some(Message::Event { .. }) => {}
                 Some(_) => return Err("unexpected message from the helper".into()),
                 None => {
                     let n = self

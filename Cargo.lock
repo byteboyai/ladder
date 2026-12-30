@@ -1489,6 +1489,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ladder-codesign"
+version = "0.1.0"
+dependencies = [
+ "core-foundation",
+ "libc",
+]
+
+[[package]]
 name = "ladder-policy"
 version = "0.1.0"
 dependencies = [

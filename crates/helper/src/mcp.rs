@@ -116,7 +116,9 @@ fn tools() -> Vec<Tool> {
         ),
         tool(
             "computer_type",
-            "Type text into the focused field, or click element (or x and y) first. Refused for password fields.",
+            "Type text into the focused field, or click element (or x and y) first. Refused for password fields. \
+             Electron and web-based apps often ignore it (outcome unverified, nothing on screen): \
+             use computer_press_key or the app's on-screen keys there.",
             object(
                 serde_json::json!({"window_id": id, "text": {"type": "string", "maxLength": 2000}}),
                 &["window_id", "text"],

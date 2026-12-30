@@ -38,6 +38,11 @@ app; grant it Accessibility and Screen Recording in System Settings.
 
 ## Known limits
 
+- `computer_type` does not reach web content in Electron apps (seen in
+  GeoGebra). Clicks and `computer_press_key` do, for letters, digits and named
+  keys only.
+- `cmd+a` did not select all in a background TextEdit. Other shortcuts are run
+  as menu items by title and can be refused in localized apps.
 - A Paste button or right-click Paste inside an approved window is not blocked,
   so an agent that may operate an app can reach the clipboard that way.
 - A password field that appears while a piece of text (up to 50 characters) is

@@ -263,7 +263,7 @@ fn error(failure: Failure) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::Window;
+    use crate::tools::{Observation, Window};
     use ladder_policy::{AppIdentity, ApprovalAsk, ApprovalChoice};
     use ladder_proto::{Image, ToolOutput};
     use std::sync::{
@@ -289,7 +289,7 @@ mod tests {
         async fn windows(&self) -> Result<Vec<Window>, ErrorCode> {
             Ok(self.0.lock().unwrap().clone())
         }
-        async fn observe(&self, window: &Window, _max: u32) -> Result<ToolOutput, ErrorCode> {
+        async fn observe(&self, window: &Window, _max: u32) -> Result<Observation, ErrorCode> {
             let fault = *self.1.lock().unwrap();
             if fault == Fault::Slow {
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -298,20 +298,13 @@ mod tests {
                 *self.1.lock().unwrap() = Fault::Revoked;
             }
             if matches!(fault, Fault::NoImage | Fault::RevokedDuringCapture) {
-                return Ok(ToolOutput {
-                    text: "Screenshot unavailable".into(),
-                    images: Vec::new(),
-                    is_error: false,
-                });
+                return Ok(observation(window, Vec::new()));
             }
-            Ok(ToolOutput {
-                text: window.title.clone(),
-                images: vec![Image {
-                    mime: "image/png".into(),
-                    base64: "AAAA".into(),
-                }],
-                is_error: false,
-            })
+            let image = Image {
+                mime: "image/png".into(),
+                base64: "AAAA".into(),
+            };
+            Ok(observation(window, vec![image]))
         }
         fn ready(&self) -> Result<(), ErrorCode> {
             // The grant looks fine until a capture has failed.
@@ -319,6 +312,21 @@ mod tests {
         }
         fn permissions(&self) -> (bool, bool) {
             (true, true)
+        }
+    }
+
+    /// Rows 0 and 1 are the window's; 2 and 3 are the menu bar's.
+    fn observation(window: &Window, images: Vec<Image>) -> Observation {
+        Observation {
+            tree: format!(
+                "- [0] AXWindow \"{}\"\n  - [1] AXTextArea\n- [2] AXMenuBar\n  - [3] AXMenuBarItem \"Apple\"\n",
+                window.title
+            ),
+            snapshot_id: "s0000002a".into(),
+            width: 100,
+            height: 50,
+            truncated: false,
+            images,
         }
     }
 
@@ -641,6 +649,23 @@ mod tests {
         assert!(start().stopped());
         start().set_stopped(false);
         assert!(!start().stopped());
+    }
+
+    #[tokio::test]
+    async fn observe_hides_the_menu_bar_from_the_agent() {
+        let d = daemon("menus", ApprovalChoice::ThisConnection, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        let text = match client.tool("computer_observe", r#"{"window_id":1}"#).await {
+            Reply::Tool(output) => output.text,
+            other => panic!("{other:?}"),
+        };
+        assert!(
+            !text.contains("AXMenu") && !text.contains("Apple"),
+            "{text}"
+        );
+        for part in ["AXTextArea", "s0000002a:", "size=100x50", "window_id=1"] {
+            assert!(text.contains(part), "{part} missing: {text}");
+        }
     }
 
     #[tokio::test]

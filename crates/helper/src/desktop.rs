@@ -4,12 +4,12 @@ use std::{collections::HashMap, sync::Arc};
 
 use cua_driver_sdk::{CuaDriver, ToolResult};
 use ladder_policy::AppIdentity;
-use ladder_proto::{ErrorCode, Image, ToolOutput};
+use ladder_proto::{ErrorCode, Image};
 use objc2_app_kit::NSRunningApplication;
 
 use crate::{
     journal, permissions,
-    tools::{Desktop, Window},
+    tools::{Desktop, Observation, Window},
 };
 
 /// Long edge of screenshots sent to agents.
@@ -50,6 +50,31 @@ fn parse_windows(structured_json: &str) -> Option<Vec<RawWindow>> {
             })
             .collect(),
     )
+}
+
+/// A `get_window_state` result, without its images. A failed capture has no
+/// screenshot size.
+fn parse_state(structured_json: &str) -> Option<Observation> {
+    #[derive(serde::Deserialize)]
+    struct State {
+        tree_markdown: String,
+        snapshot_id: String,
+        #[serde(default)]
+        screenshot_width: u32,
+        #[serde(default)]
+        screenshot_height: u32,
+        #[serde(default)]
+        truncated: bool,
+    }
+    let state: State = serde_json::from_str(structured_json).ok()?;
+    Some(Observation {
+        tree: state.tree_markdown,
+        snapshot_id: state.snapshot_id,
+        width: state.screenshot_width,
+        height: state.screenshot_height,
+        truncated: state.truncated,
+        images: Vec::new(),
+    })
 }
 
 /// Who owns a process. `None` (not an app, or unsigned) hides its windows:
@@ -110,7 +135,7 @@ impl Desktop for CuaDesktop {
             .collect())
     }
 
-    async fn observe(&self, window: &Window, max_elements: u32) -> Result<ToolOutput, ErrorCode> {
+    async fn observe(&self, window: &Window, max_elements: u32) -> Result<Observation, ErrorCode> {
         let args = serde_json::json!({
             "pid": window.pid,
             "window_id": window.window_id,
@@ -118,18 +143,23 @@ impl Desktop for CuaDesktop {
             "max_image_dimension": MAX_IMAGE_DIMENSION,
         });
         let result = self.call("get_window_state", args).await?;
-        Ok(ToolOutput {
-            text: result.text,
-            images: result
-                .images
-                .into_iter()
-                .map(|i| Image {
-                    mime: i.mime_type,
-                    base64: i.data_base64,
-                })
-                .collect(),
-            is_error: result.is_error,
-        })
+        if result.is_error {
+            return Err(ErrorCode::Driver);
+        }
+        let mut seen = result
+            .structured_json
+            .as_deref()
+            .and_then(parse_state)
+            .ok_or(ErrorCode::Driver)?;
+        seen.images = result
+            .images
+            .into_iter()
+            .map(|i| Image {
+                mime: i.mime_type,
+                base64: i.data_base64,
+            })
+            .collect();
+        Ok(seen)
     }
 
     fn ready(&self) -> Result<(), ErrorCode> {

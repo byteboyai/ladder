@@ -3,9 +3,13 @@
 use std::future::Future;
 
 use ladder_policy::{AppIdentity, Approver, Gate, Verdict};
-use ladder_proto::{ErrorCode, ToolOutput};
+use ladder_proto::{ErrorCode, Image, ToolOutput};
 
-use crate::{journal, ui::approval::claim};
+use crate::{
+    journal,
+    tree::{self, Snapshot},
+    ui::approval::claim,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
@@ -21,11 +25,44 @@ pub trait Desktop: Send + Sync + 'static {
         &self,
         window: &Window,
         max_elements: u32,
-    ) -> impl Future<Output = Result<ToolOutput, ErrorCode>> + Send;
+    ) -> impl Future<Output = Result<Observation, ErrorCode>> + Send;
     /// Fails when the screen cannot be captured right now.
     fn ready(&self) -> Result<(), ErrorCode>;
     /// `(accessibility, screen_recording)`.
     fn permissions(&self) -> (bool, bool);
+}
+
+/// One look at a window, as the driver reports it.
+pub struct Observation {
+    /// Unfiltered: it still has the menu bar.
+    pub tree: String,
+    pub snapshot_id: String,
+    /// Of the screenshot.
+    pub width: u32,
+    pub height: u32,
+    pub truncated: bool,
+    pub images: Vec<Image>,
+}
+
+/// What the agent is told about a window.
+fn describe(window_id: u32, seen: Observation) -> (ToolOutput, Snapshot) {
+    let (tree, snapshot) = tree::window_only(&seen.tree, seen.width, seen.height);
+    let mut text = format!(
+        "window_id={window_id} size={}x{}\nTo act on row [N] pass element \"{}:N\"; x and y \
+         are pixels of this screenshot.\n",
+        seen.width, seen.height, seen.snapshot_id
+    );
+    if seen.truncated {
+        text.push_str("The list of controls was cut short; raise max_elements to see more.\n");
+    }
+    text.push('\n');
+    text.push_str(&tree);
+    let output = ToolOutput {
+        text,
+        images: seen.images,
+        is_error: false,
+    };
+    (output, snapshot)
 }
 
 const DEFAULT_MAX_ELEMENTS: u32 = 500;
@@ -129,10 +166,10 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                     .clamp(1, MAX_ELEMENTS);
                 let _turn = self.turn.lock().await;
                 self.desktop.ready()?;
-                let output = self.desktop.observe(&window, max).await?;
+                let seen = self.desktop.observe(&window, max).await?;
                 // The user may have pressed stop while the capture ran.
                 check_stopped()?;
-                if output.images.is_empty() {
+                if seen.images.is_empty() {
                     // The driver reports a failed capture as success with text.
                     self.desktop.ready()?;
                     return Err(Failure {
@@ -142,7 +179,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                             .into(),
                     });
                 }
-                Ok(output)
+                Ok(describe(window.window_id, seen).0)
             }
             other => Err(Failure {
                 code: ErrorCode::Internal,

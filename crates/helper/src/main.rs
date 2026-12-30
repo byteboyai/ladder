@@ -7,6 +7,7 @@ mod paths;
 mod permissions;
 mod server;
 mod tools;
+mod tree;
 mod ui;
 
 use std::{io::ErrorKind, process::ExitCode, sync::Arc};

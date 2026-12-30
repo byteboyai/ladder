@@ -32,4 +32,9 @@ app; grant it Accessibility and Screen Recording in System Settings.
 - "Stop all" in the menu bar refuses everything until "resume".
 - What an agent sees is sent wherever that agent sends it.
 
+Opening the app yourself starts it too; it lives in the menu bar as "Ladder".
+What was asked and answered is logged to
+`~/Library/Application Support/Ladder AI Helper/logs/helper.log` (no
+screenshots, window contents or titles).
+
 See `docs/p1-acceptance.md` for what was tested and the known limits.

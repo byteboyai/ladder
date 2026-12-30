@@ -8,7 +8,7 @@ use ladder_proto::{ErrorCode, Image, ToolOutput};
 use objc2_app_kit::NSRunningApplication;
 
 use crate::{
-    permissions,
+    journal, permissions,
     tools::{Desktop, Window},
 };
 
@@ -81,7 +81,7 @@ impl CuaDesktop {
             .call_tool(name.into(), args.to_string())
             .await
             .map_err(|error| {
-                eprintln!("ladder: driver {name} failed: {error}");
+                journal::record(&format!("driver {name} failed: {error}"));
                 ErrorCode::Driver
             })
     }

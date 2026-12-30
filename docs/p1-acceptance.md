@@ -39,8 +39,6 @@ which needs a process allowed to post events.
 - The real-agent run had Dozer running (the helper does not use it).
 - Not tested: the Controller role (needs a host signed with the same identity),
   the five-minute timeout on the signed build.
-- No `logs/` directory: decisions and errors are lost when the app is started by
-  `open`.
 - Cancelling one MCP call drops the connection and with it its approvals.
 - A hostile caller can ask again by reconnecting.
 - Menu items (including "resume") do not reject synthetic clicks.
@@ -48,5 +46,4 @@ which needs a process allowed to post events.
   is the only way to cut them off.
 - Missing permissions trigger the system prompt on each `observe`.
 - Approval buttons accept a mouse click only (no keyboard or VoiceOver).
-- Opening the app with no arguments (double-click) exits at once.
 - The forbidden list does not cover every terminal or password manager.

@@ -1,4 +1,5 @@
 mod desktop;
+mod journal;
 mod mcp;
 mod paths;
 mod permissions;
@@ -33,6 +34,8 @@ fn serve() -> Result<(), String> {
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
     // AppKit keeps the main thread; the daemon runs on the runtime's threads.
+    journal::init(dir.join("logs/helper.log"));
+    journal::record(concat!("started version ", env!("CARGO_PKG_VERSION")));
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let _guard = runtime.enter();
     let gate = Gate::new(ui::approval::AppKitApprover::default());
@@ -85,6 +88,29 @@ fn mcp_proxy() -> Result<(), String> {
     runtime.block_on(mcp::run(mcp::Proxy::new(socket, mcp::launch_own_bundle)))
 }
 
+const USAGE: &str = "usage: ladder serve | mcp";
+
+#[derive(Debug, PartialEq)]
+enum Mode {
+    Serve,
+    Proxy,
+    ApprovalDemo,
+    Usage,
+}
+
+/// Opening the app gives no argument. That only means "serve" when launchd
+/// started it: run by hand, the helper would act with the terminal's
+/// permissions instead of its own.
+fn mode(argument: Option<&str>, in_bundle: bool, parent_pid: u32) -> Mode {
+    match argument {
+        Some("serve") => Mode::Serve,
+        Some("mcp") => Mode::Proxy,
+        Some("approval-demo") => Mode::ApprovalDemo,
+        None if in_bundle && parent_pid == 1 => Mode::Serve,
+        _ => Mode::Usage,
+    }
+}
+
 fn main() -> ExitCode {
     // Inherited settings could make the driver write screenshots to disk.
     let inherited: Vec<_> = std::env::vars_os()
@@ -98,18 +124,46 @@ fn main() -> ExitCode {
     // The driver must not phone home. Set before any thread exists.
     // SAFETY: the process is still single-threaded.
     unsafe { std::env::set_var("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false") };
-    let result = match std::env::args().nth(1).as_deref() {
-        Some("serve") => serve(),
-        Some("mcp") => mcp_proxy(),
+    let in_bundle = std::env::current_exe().is_ok_and(|exe| {
+        exe.ancestors()
+            .any(|p| p.extension().is_some_and(|e| e == "app"))
+    });
+    let argument = std::env::args().nth(1);
+    let result = match mode(
+        argument.as_deref(),
+        in_bundle,
+        std::os::unix::process::parent_id(),
+    ) {
+        Mode::Serve => serve(),
+        Mode::Proxy => mcp_proxy(),
         #[cfg(debug_assertions)]
-        Some("approval-demo") => approval_demo(),
-        _ => Err("usage: ladder serve | mcp".into()),
+        Mode::ApprovalDemo => approval_demo(),
+        #[cfg(not(debug_assertions))]
+        Mode::ApprovalDemo => Err(USAGE.into()),
+        Mode::Usage => Err(USAGE.into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("ladder: {error}");
+            journal::record(&error);
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_app_starts_the_helper() {
+        // launchd (pid 1) is the parent of an app opened from Finder.
+        assert_eq!(mode(None, true, 1), Mode::Serve);
+        // Run by hand, it would borrow the terminal's permissions.
+        assert_eq!(mode(None, true, 500), Mode::Usage);
+        assert_eq!(mode(None, false, 1), Mode::Usage);
+        assert_eq!(mode(Some("serve"), false, 500), Mode::Serve);
+        assert_eq!(mode(Some("mcp"), true, 500), Mode::Proxy);
+        assert_eq!(mode(Some("nonsense"), true, 1), Mode::Usage);
     }
 }

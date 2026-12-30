@@ -5,6 +5,8 @@ use std::future::Future;
 use ladder_policy::{AppIdentity, Approver, Gate, Verdict};
 use ladder_proto::{ErrorCode, ToolOutput};
 
+use crate::{journal, ui::approval::claim};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Window {
     pub window_id: u32,
@@ -165,6 +167,11 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             .gate
             .check(caller.conn, &window.app, caller.client, caller.cwd)
             .await;
+        journal::record(&format!(
+            "conn={} app={} verdict={verdict:?}",
+            caller.conn,
+            claim(window.app.bundle_id.as_deref().unwrap_or("?"))
+        ));
         match verdict {
             Verdict::Forbidden => Err(failure(ErrorCode::Forbidden)),
             Verdict::Denied => Err(failure(ErrorCode::Denied)),

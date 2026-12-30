@@ -21,6 +21,8 @@ use objc2_core_graphics::{CGEvent, CGEventField};
 use objc2_foundation::{NSObject, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 use tokio::sync::oneshot;
 
+use crate::journal;
+
 /// The approve buttons are dead until the window has been readable this long.
 const ARM_DELAY: Duration = Duration::from_millis(500);
 /// Nobody answering counts as a refusal.
@@ -50,7 +52,7 @@ pub fn accepts_click(shown_for: Duration, source_pid: i64, choice: ApprovalChoic
 
 /// Caller-controlled text on one short line: no control, separator or
 /// direction-override characters that could fake parts of the window.
-fn claim(text: &str) -> String {
+pub(crate) fn claim(text: &str) -> String {
     let mut clean: String = text
         .chars()
         .filter(|c| {
@@ -138,23 +140,12 @@ fn clicked(mtm: MainThreadMarker, id: u64, choice: ApprovalChoice) {
         map.get(&id).map(|pending| {
             let source = click_source(mtm, &pending.panel);
             let accepted = accepts_click(pending.shown.elapsed(), source, choice);
-            if !accepted {
-                eprintln!("ladder: ignored a click on the approval window (source {source})");
-            } else if cfg!(debug_assertions) {
-                let event = NSApplication::sharedApplication(mtm).currentEvent();
-                let detail = event.and_then(|e| e.CGEvent()).map(|cg| {
-                    let field = |f| CGEvent::integer_value_field(Some(&cg), f);
-                    (
-                        field(CGEventField::EventSourceUnixProcessID),
-                        field(CGEventField::EventSourceStateID),
-                        CGEvent::location(Some(&cg)),
-                    )
-                });
-                eprintln!(
-                    "ladder: accepted {choice:?} after {:?}, source {source}, (pid, state, at) = {detail:?}",
-                    pending.shown.elapsed()
-                );
-            }
+            // The source is what tells a person from a program afterwards.
+            let outcome = if accepted { "accepted" } else { "ignored" };
+            journal::record(&format!(
+                "approval click {outcome}: {choice:?} after {:.1}s, source pid {source}",
+                pending.shown.elapsed().as_secs_f32()
+            ));
             accepted
         })
     });
@@ -280,6 +271,11 @@ impl Approver for AppKitApprover {
         let warning = warning_text(&ask);
         let (sender, receiver) = oneshot::channel();
         let _close = CloseOnDrop(id);
+        journal::record(&format!(
+            "asking about app={} for client={}",
+            claim(ask.app.bundle_id.as_deref().unwrap_or("?")),
+            claim(&ask.claimed_client)
+        ));
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
                 show(mtm, id, &text, &warning, sender);
@@ -287,7 +283,10 @@ impl Approver for AppKitApprover {
         });
         match tokio::time::timeout(TIMEOUT, receiver).await {
             Ok(Ok(choice)) => choice,
-            _ => ApprovalChoice::NoAnswer,
+            _ => {
+                journal::record("nobody answered the approval window");
+                ApprovalChoice::NoAnswer
+            }
         }
     }
 }

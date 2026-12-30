@@ -18,8 +18,9 @@ use tokio::{
 };
 
 use crate::{
+    journal,
     tools::{Caller, Desktop, Failure, Tools, failure},
-    ui::menu::MenuModel,
+    ui::{approval::claim, menu::MenuModel},
 };
 
 pub struct Helper<D, A: Approver> {
@@ -49,6 +50,7 @@ impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
     }
     fn set_stopped(&self, stopped: bool) {
         self.stopped.store(stopped, Ordering::SeqCst);
+        journal::record(if stopped { "stop all" } else { "resume" });
         let Some(marker) = &self.stop_marker else {
             return;
         };
@@ -59,7 +61,7 @@ impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
         if let Err(error) = saved
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            eprintln!("ladder: could not save the stop state: {error}");
+            journal::record(&format!("could not save the stop state: {error}"));
         }
     }
     fn permissions(&self) -> (bool, bool) {
@@ -94,7 +96,7 @@ pub async fn run<D: Desktop, A: Approver + 'static>(
                 tokio::spawn(serve(stream, helper.clone()));
             }
             Err(error) => {
-                eprintln!("ladder: accept failed: {error}");
+                journal::record(&format!("accept failed: {error}"));
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
@@ -141,6 +143,7 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         _ = &mut worker => {}
     }
     helper.tools.gate.drop_connection(conn);
+    journal::record(&format!("conn={conn} closed"));
 }
 
 async fn handle<D: Desktop, A: Approver + 'static>(
@@ -165,8 +168,13 @@ async fn handle<D: Desktop, A: Approver + 'static>(
                 if version != PROTOCOL_VERSION {
                     (error(failure(ErrorCode::Version)), true)
                 } else if role == Role::Controller && !trusted_host {
+                    journal::record(&format!("conn={conn} refused the controller role"));
                     (error(failure(ErrorCode::Forbidden)), true)
                 } else {
+                    journal::record(&format!(
+                        "conn={conn} hello role={role:?} client={}",
+                        claim(&client_name)
+                    ));
                     session = Some(Session {
                         conn,
                         role,
@@ -208,7 +216,17 @@ async fn answer<D: Desktop, A: Approver + 'static>(
                 cwd: session.cwd.as_deref(),
             };
             let stopped = || helper.stopped.load(Ordering::SeqCst);
-            match helper.tools.call(caller, &name, &args_json, stopped).await {
+            let result = helper.tools.call(caller, &name, &args_json, stopped).await;
+            let outcome = match &result {
+                Ok(_) => "ok".into(),
+                Err(failure) => format!("{:?}", failure.code),
+            };
+            journal::record(&format!(
+                "conn={} {} -> {outcome}",
+                session.conn,
+                claim(&name)
+            ));
+            match result {
                 Ok(output) => Reply::Tool(output),
                 Err(failure) => error(failure),
             }
@@ -623,6 +641,36 @@ mod tests {
         assert!(start().stopped());
         start().set_stopped(false);
         assert!(!start().stopped());
+    }
+
+    #[tokio::test]
+    async fn events_are_logged_without_window_contents() {
+        let file = std::env::temp_dir().join(format!("ls-{}-events.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        crate::journal::init(file.clone());
+        let d = daemon("events", ApprovalChoice::Deny, false);
+        let mut client = Client::raw(&d).await;
+        client
+            .call(Request::Hello {
+                version: PROTOCOL_VERSION,
+                role: Role::Agent,
+                client_name: "log-test-client".into(),
+                cwd: None,
+            })
+            .await;
+        client.tool("computer_observe", r#"{"window_id":1}"#).await;
+        d.menu.set_stopped(true);
+        let text = std::fs::read_to_string(&file).unwrap();
+        for part in [
+            "client=log-test-client",
+            "app=com.a",
+            "verdict=Denied",
+            "computer_observe -> Denied",
+            "stop all",
+        ] {
+            assert!(text.contains(part), "{part} missing:\n{text}");
+        }
+        assert!(!text.contains("com.a window"), "a window title was logged");
     }
 
     #[tokio::test]

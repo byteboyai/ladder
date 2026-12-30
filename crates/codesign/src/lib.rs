@@ -39,14 +39,14 @@ pub fn verify_peer(
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn signing_identity_of(_app_path: &std::path::Path) -> Result<String, PeerError> {
+pub fn signing_identity_of(_pid: i32) -> Result<String, PeerError> {
     Err(PeerError::Unsupported)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{os::unix::net::UnixStream, path::Path};
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn requirement_pins_identifier_and_leaf() {
@@ -72,12 +72,53 @@ mod tests {
         );
     }
 
+    /// A tiny program that sleeps, signed ad hoc with the given requirement.
+    #[cfg(target_os = "macos")]
+    fn sleeper(name: &str, requirement: Option<&str>) -> std::process::Child {
+        use std::process::Command;
+        let dir = std::env::temp_dir().join(format!("lc-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("s.c");
+        std::fs::write(&source, "#include <unistd.h>\nint main(){sleep(30);}\n").unwrap();
+        let binary = dir.join(name);
+        let built = Command::new("cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&binary)
+            .status();
+        assert!(built.unwrap().success());
+        let mut sign = Command::new("codesign");
+        sign.args(["-f", "-s", "-"]);
+        if let Some(requirement) = requirement {
+            sign.arg(format!("-r=designated => {requirement}"));
+        }
+        assert!(sign.arg(&binary).output().unwrap().status.success());
+        Command::new(&binary).spawn().unwrap()
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
-    fn system_app_has_a_signing_identity() {
-        let path = Path::new("/System/Applications/TextEdit.app");
-        let first = signing_identity_of(path).unwrap();
-        assert!(first.contains("com.apple.TextEdit"), "{first}");
-        assert_eq!(signing_identity_of(path).unwrap(), first);
+    fn running_process_has_a_stable_signing_identity() {
+        let mut child = sleeper("honest", None);
+        let first = signing_identity_of(child.id() as i32);
+        let second = signing_identity_of(child.id() as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(first.as_ref().unwrap().contains("cdhash"), "{first:?}");
+        assert_eq!(first, second);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn process_claiming_another_apps_identity_is_refused() {
+        let claim = r#"identifier "com.apple.TextEdit" and anchor apple"#;
+        let mut child = sleeper("forged", Some(claim));
+        let identity = signing_identity_of(child.id() as i32);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            matches!(identity, Err(PeerError::Rejected(_))),
+            "{identity:?}"
+        );
     }
 }

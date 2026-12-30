@@ -2,6 +2,7 @@
 
 use std::{
     os::unix::net::UnixStream as StdUnixStream,
+    path::PathBuf,
     sync::{
         Arc, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -26,6 +27,7 @@ pub struct Helper<D, A: Approver> {
     /// Is the peer a host allowed to take the Controller role?
     is_controller: fn(&StdUnixStream) -> bool,
     stopped: AtomicBool,
+    stop_marker: Option<PathBuf>,
     connections: AtomicU64,
 }
 
@@ -35,6 +37,7 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
             tools: Tools::new(desktop, gate),
             is_controller,
             stopped: AtomicBool::new(false),
+            stop_marker: None,
             connections: AtomicU64::new(1),
         }
     }
@@ -46,6 +49,18 @@ impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
     }
     fn set_stopped(&self, stopped: bool) {
         self.stopped.store(stopped, Ordering::SeqCst);
+        let Some(marker) = &self.stop_marker else {
+            return;
+        };
+        let saved = match stopped {
+            true => std::fs::write(marker, b""),
+            false => std::fs::remove_file(marker),
+        };
+        if let Err(error) = saved
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("ladder: could not save the stop state: {error}");
+        }
     }
     fn trusted(&self) -> Vec<AppIdentity> {
         let trust = self.tools.gate.trust().lock();
@@ -59,6 +74,16 @@ impl<D: Desktop, A: Approver + 'static> MenuModel for Helper<D, A> {
     }
     fn permissions(&self) -> (bool, bool) {
         self.tools.desktop.permissions()
+    }
+}
+
+impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
+    /// "Stop all" then outlives the process: quitting or killing the helper
+    /// does not undo it. The stop is in force while `marker` exists.
+    pub fn remember_stop_in(mut self, marker: PathBuf) -> Self {
+        self.stopped = AtomicBool::new(marker.exists());
+        self.stop_marker = Some(marker);
+        self
     }
 }
 
@@ -107,7 +132,9 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         loop {
             match decoder.next() {
                 Ok(Some(Message::Request { id, body })) => {
-                    if sender.send((id, body)).await.is_err() {
+                    // Never wait for room: a caller that floods and leaves
+                    // must still be noticed, so an overfull queue ends it.
+                    if sender.try_send((id, body)).is_err() {
                         return;
                     }
                 }
@@ -207,11 +234,11 @@ async fn answer<D: Desktop, A: Approver + 'static>(
             error(failure(ErrorCode::Forbidden))
         }
         Request::Stop => {
-            helper.set_stopped(true);
+            MenuModel::set_stopped(helper, true);
             Reply::Ok
         }
         Request::Resume => {
-            helper.set_stopped(false);
+            MenuModel::set_stopped(helper, false);
             Reply::Ok
         }
         Request::Hello { .. } => error(failure(ErrorCode::Version)),
@@ -237,13 +264,38 @@ mod tests {
     };
 
     #[derive(Clone)]
-    struct FakeDesktop(Arc<Mutex<Vec<Window>>>);
+    struct FakeDesktop(Arc<Mutex<Vec<Window>>>, Arc<Mutex<Fault>>);
+
+    /// What goes wrong during a capture.
+    #[derive(Clone, Copy, Default, PartialEq)]
+    enum Fault {
+        #[default]
+        None,
+        NoImage,
+        RevokedDuringCapture,
+        Revoked,
+        Slow,
+    }
 
     impl Desktop for FakeDesktop {
         async fn windows(&self) -> Result<Vec<Window>, ErrorCode> {
             Ok(self.0.lock().unwrap().clone())
         }
         async fn observe(&self, window: &Window, _max: u32) -> Result<ToolOutput, ErrorCode> {
+            let fault = *self.1.lock().unwrap();
+            if fault == Fault::Slow {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+            if fault == Fault::RevokedDuringCapture {
+                *self.1.lock().unwrap() = Fault::Revoked;
+            }
+            if matches!(fault, Fault::NoImage | Fault::RevokedDuringCapture) {
+                return Ok(ToolOutput {
+                    text: "Screenshot unavailable".into(),
+                    images: Vec::new(),
+                    is_error: false,
+                });
+            }
             Ok(ToolOutput {
                 text: window.title.clone(),
                 images: vec![Image {
@@ -254,10 +306,18 @@ mod tests {
             })
         }
         fn ready(&self) -> Result<(), ErrorCode> {
-            Ok(())
+            // The grant looks fine until a capture has failed.
+            static_ready(*self.1.lock().unwrap())
         }
         fn permissions(&self) -> (bool, bool) {
             (true, true)
+        }
+    }
+
+    fn static_ready(fault: Fault) -> Result<(), ErrorCode> {
+        match fault {
+            Fault::Revoked => Err(ErrorCode::PermissionMissing),
+            _ => Ok(()),
         }
     }
 
@@ -289,6 +349,7 @@ mod tests {
         windows: Arc<Mutex<Vec<Window>>>,
         asked: Arc<AtomicUsize>,
         menu: Arc<dyn MenuModel>,
+        fault: Arc<Mutex<Fault>>,
     }
 
     fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
@@ -301,8 +362,9 @@ mod tests {
             window(2, "com.apple.Terminal"),
         ]));
         let asked = Arc::new(AtomicUsize::new(0));
+        let fault = Arc::new(Mutex::new(Fault::None));
         let helper = Helper::new(
-            FakeDesktop(windows.clone()),
+            FakeDesktop(windows.clone(), fault.clone()),
             Gate::new(TrustStore::load(trust), Answer(choice, asked.clone())),
             if controller { |_| true } else { |_| false },
         );
@@ -315,6 +377,7 @@ mod tests {
             windows,
             asked,
             menu,
+            fault,
         }
     }
 
@@ -477,6 +540,124 @@ mod tests {
         assert!(d.menu.stopped());
         let reply = client.tool("computer_list_windows", "{}").await;
         assert_eq!(code(reply), ErrorCode::Stopped);
+    }
+
+    #[tokio::test]
+    async fn failed_capture_is_an_error_that_says_why() {
+        let d = daemon("noimage", ApprovalChoice::Always, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        *d.fault.lock().unwrap() = Fault::NoImage;
+        let reply = client.tool("computer_observe", r#"{"window_id":1}"#).await;
+        assert_eq!(code(reply), ErrorCode::Driver);
+    }
+
+    #[tokio::test]
+    async fn permission_revoked_during_capture_is_reported_as_missing() {
+        let d = daemon("revoked", ApprovalChoice::Always, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        *d.fault.lock().unwrap() = Fault::RevokedDuringCapture;
+        let reply = client.tool("computer_observe", r#"{"window_id":1}"#).await;
+        assert_eq!(code(reply), ErrorCode::PermissionMissing);
+    }
+
+    #[tokio::test]
+    async fn stop_pressed_during_capture_withholds_the_screenshot() {
+        let d = daemon("midstop", ApprovalChoice::Always, false);
+        let mut client = Client::connect(&d, Role::Agent).await;
+        *d.fault.lock().unwrap() = Fault::Slow;
+        let menu = d.menu.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            menu.set_stopped(true);
+        });
+        let reply = client.tool("computer_observe", r#"{"window_id":1}"#).await;
+        assert_eq!(code(reply), ErrorCode::Stopped);
+    }
+
+    #[tokio::test]
+    async fn flooding_and_disconnecting_still_cancels_the_question() {
+        struct Held(Arc<AtomicUsize>);
+        struct OnDrop(Arc<AtomicUsize>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        impl Approver for Held {
+            async fn ask(&self, _ask: ApprovalAsk) -> ApprovalChoice {
+                let _closed = OnDrop(self.0.clone());
+                std::future::pending().await
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ls-{}-flood", std::process::id()));
+        let path = base.with_extension("sock");
+        let _ = std::fs::remove_file(&path);
+        let closed = Arc::new(AtomicUsize::new(0));
+        let helper = Helper::new(
+            FakeDesktop(
+                Arc::new(Mutex::new(vec![window(1, "com.a")])),
+                Arc::default(),
+            ),
+            Gate::new(
+                TrustStore::load(base.with_extension("json")),
+                Held(closed.clone()),
+            ),
+            |_| false,
+        );
+        tokio::spawn(run(UnixListener::bind(&path).unwrap(), Arc::new(helper)));
+        let mut stream = UnixStream::connect(&path).await.unwrap();
+        let mut bytes = encode(&Message::Request {
+            id: 1,
+            body: hello(Role::Agent, PROTOCOL_VERSION),
+        })
+        .unwrap();
+        let mut flood = Vec::new();
+        for id in 2..60 {
+            let body = Request::Tool {
+                name: "computer_observe".into(),
+                args_json: r#"{"window_id":1}"#.into(),
+            };
+            let frame = encode(&Message::Request { id, body }).unwrap();
+            match id {
+                2 => bytes.extend(frame),
+                _ => flood.extend(frame),
+            }
+        }
+        stream.write_all(&bytes).await.unwrap();
+        // Let the question open before burying it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = stream.write_all(&flood).await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        drop(stream);
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            closed.load(Ordering::SeqCst),
+            1,
+            "the question is still open"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_survives_a_restart() {
+        let file = std::env::temp_dir().join(format!("ls-{}-stopmark", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let start = || {
+            let base = std::env::temp_dir().join(format!("ls-{}-stopmark-t", std::process::id()));
+            Helper::new(
+                FakeDesktop(Arc::default(), Arc::default()),
+                Gate::new(
+                    TrustStore::load(base),
+                    Answer(ApprovalChoice::Deny, Arc::default()),
+                ),
+                |_| false,
+            )
+            .remember_stop_in(file.clone())
+        };
+        assert!(!start().stopped());
+        start().set_stopped(true);
+        assert!(start().stopped());
+        start().set_stopped(false);
+        assert!(!start().stopped());
     }
 
     #[tokio::test]

@@ -1666,12 +1666,12 @@ name = "ladder"
 version = "0.1.0"
 dependencies = [
  "core-foundation",
- "core-graphics",
  "cua-driver-sdk",
  "dispatch2",
  "ladder-codesign",
  "ladder-policy",
  "ladder-proto",
+ "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-core-graphics",

@@ -4,7 +4,6 @@
 use std::{
     ffi::c_void,
     os::{fd::AsRawFd, unix::net::UnixStream},
-    path::Path,
     ptr,
 };
 
@@ -15,7 +14,6 @@ use core_foundation::{
     dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
     string::{CFString, CFStringRef},
-    url::{CFURL, CFURLRef},
 };
 
 use crate::{PeerError, requirement_for};
@@ -32,6 +30,7 @@ const LOCAL_PEERTOKEN: libc::c_int = 0x006;
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     static kSecGuestAttributeAudit: CFStringRef;
+    static kSecGuestAttributePid: CFStringRef;
     static kSecCodeInfoCertificates: CFStringRef;
     static kSecCodeInfoFlags: CFStringRef;
 
@@ -43,7 +42,6 @@ unsafe extern "C" {
         guest: *mut CFTypeRef,
     ) -> OSStatus;
     fn SecCodeCopyStaticCode(code: CFTypeRef, flags: u32, out: *mut CFTypeRef) -> OSStatus;
-    fn SecStaticCodeCreateWithPath(path: CFURLRef, flags: u32, out: *mut CFTypeRef) -> OSStatus;
     fn SecCodeCheckValidity(code: CFTypeRef, flags: u32, requirement: CFTypeRef) -> OSStatus;
     fn SecRequirementCreateWithString(
         text: CFStringRef,
@@ -183,15 +181,27 @@ pub fn verify_peer(stream: &UnixStream, identifier: &str) -> Result<(), PeerErro
     Ok(())
 }
 
-/// The app's designated requirement: stable across updates for properly signed
-/// apps, tied to the exact binary for ad-hoc ones.
-pub fn signing_identity_of(app_path: &Path) -> Result<String, PeerError> {
-    let url = CFURL::from_path(app_path, true)
-        .ok_or_else(|| PeerError::Os(format!("bad path {}", app_path.display())))?;
-    let code =
-        copy(|out| unsafe { SecStaticCodeCreateWithPath(url.as_concrete_TypeRef(), 0, out) })?;
-    let requirement =
-        copy(|out| unsafe { SecCodeCopyDesignatedRequirement(code.as_CFTypeRef(), 0, out) })?;
+/// The designated requirement of the running process: stable across updates for
+/// properly signed apps, tied to the exact binary for ad-hoc ones. A signature
+/// can claim any requirement it likes, so the process must also satisfy it.
+pub fn signing_identity_of(pid: i32) -> Result<String, PeerError> {
+    // SAFETY: a constant string exported by Security.framework.
+    let key = unsafe { CFString::wrap_under_get_rule(kSecGuestAttributePid) };
+    let attributes = CFDictionary::from_CFType_pairs(&[(key, CFNumber::from(pid).as_CFType())]);
+    let code = copy(|out| unsafe {
+        SecCodeCopyGuestWithAttributes(ptr::null(), attributes.as_concrete_TypeRef(), 0, out)
+    })?;
+    let static_code = copy(|out| unsafe { SecCodeCopyStaticCode(code.as_CFTypeRef(), 0, out) })?;
+    let requirement = copy(|out| unsafe {
+        SecCodeCopyDesignatedRequirement(static_code.as_CFTypeRef(), 0, out)
+    })?;
+    let status =
+        unsafe { SecCodeCheckValidity(code.as_CFTypeRef(), 0, requirement.as_CFTypeRef()) };
+    if status != 0 {
+        return Err(PeerError::Rejected(format!(
+            "process {pid} does not satisfy its own requirement (Security error {status})"
+        )));
+    }
     let mut text: CFStringRef = ptr::null();
     let status = unsafe { SecRequirementCopyString(requirement.as_CFTypeRef(), 0, &mut text) };
     if status != 0 || text.is_null() {

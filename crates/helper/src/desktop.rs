@@ -57,8 +57,7 @@ fn parse_windows(structured_json: &str) -> Option<Vec<RawWindow>> {
 fn identify(pid: i32) -> Option<AppIdentity> {
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
     let bundle_id = app.bundleIdentifier()?.to_string();
-    let path = app.bundleURL()?.path()?.to_string();
-    let signing = ladder_codesign::signing_identity_of(path.as_ref()).ok()?;
+    let signing = ladder_codesign::signing_identity_of(pid).ok()?;
     let name = app.localizedName().map(|n| n.to_string());
     Some(AppIdentity {
         name: name.unwrap_or_else(|| bundle_id.clone()),

@@ -27,7 +27,20 @@ const ARM_DELAY: Duration = Duration::from_millis(500);
 const TIMEOUT: Duration = Duration::from_secs(300);
 /// A click older than this is not the one being handled.
 const CLICK_FRESHNESS: f64 = 1.0;
-const MAX_CLAIM_CHARS: usize = 80;
+const MAX_CLAIM_CHARS: usize = 40;
+
+/// Editors and IDEs whose windows usually hold a terminal (spec §6.3).
+const WITH_TERMINAL: &[&str] = &[
+    "com.microsoft.VSCode",
+    "com.microsoft.VSCodeInsiders",
+    "com.vscodium",
+    "com.todesktop.230313mzl4w4u92", // Cursor
+    "com.exafunction.windsurf",
+    "dev.zed.Zed",
+    "com.trae.app",
+    "com.google.android.studio",
+    "com.apple.dt.Xcode",
+];
 
 /// Whether a click on the window counts. `source_pid` is 0 for hardware input.
 pub fn accepts_click(shown_for: Duration, source_pid: i64, choice: ApprovalChoice) -> bool {
@@ -51,6 +64,18 @@ fn claim(text: &str) -> String {
     clean
 }
 
+/// Fixed wording shown apart from anything a caller supplies, so it cannot be
+/// pushed out of the window.
+pub fn warning_text(ask: &ApprovalAsk) -> String {
+    let mut text = String::new();
+    let id = ask.app.bundle_id.as_deref().unwrap_or_default();
+    if WITH_TERMINAL.contains(&id) || id.starts_with("com.jetbrains.") {
+        text.push_str("这个应用带内置终端,批准后能看到终端里的内容。\n");
+    }
+    text.push_str("“一直允许”对本机所有程序生效,不只这一个请求方。");
+    text
+}
+
 pub fn ask_text(ask: &ApprovalAsk) -> String {
     let mut text = format!(
         "要查看的应用:{}\n标识:{}\n请求方(自称):{}\n",
@@ -61,7 +86,6 @@ pub fn ask_text(ask: &ApprovalAsk) -> String {
     if let Some(cwd) = &ask.claimed_cwd {
         text.push_str(&format!("目录(自称):{}\n", claim(cwd)));
     }
-    text.push_str("\n“一直允许”对本机所有程序生效,不只这一个请求方。");
     text
 }
 
@@ -168,12 +192,18 @@ define_class!(
     }
 );
 
-fn show(mtm: MainThreadMarker, id: u64, text: &str, reply: oneshot::Sender<ApprovalChoice>) {
+fn show(
+    mtm: MainThreadMarker,
+    id: u64,
+    text: &str,
+    warning: &str,
+    reply: oneshot::Sender<ApprovalChoice>,
+) {
     let rect = |x, y, w, h| NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
     // No close button: the window goes away only through an answer.
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
-        rect(0.0, 0.0, 440.0, 230.0),
+        rect(0.0, 0.0, 440.0, 270.0),
         NSWindowStyleMask::Titled,
         NSBackingStoreType::Buffered,
         false,
@@ -191,8 +221,11 @@ fn show(mtm: MainThreadMarker, id: u64, text: &str, reply: oneshot::Sender<Appro
         return;
     };
     let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    label.setFrame(rect(20.0, 64.0, 400.0, 150.0));
+    label.setFrame(rect(20.0, 118.0, 400.0, 138.0));
     content.addSubview(&label);
+    let warning = NSTextField::wrappingLabelWithString(&NSString::from_str(warning), mtm);
+    warning.setFrame(rect(20.0, 58.0, 400.0, 52.0));
+    content.addSubview(&warning);
     // No key equivalents: a stray Return must not approve anything.
     for (title, action, x) in [
         ("拒绝", sel!(deny:), 20.0),
@@ -249,16 +282,17 @@ impl Approver for AppKitApprover {
         let _turn = self.one_at_a_time.lock().await;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let text = ask_text(&ask);
+        let warning = warning_text(&ask);
         let (sender, receiver) = oneshot::channel();
         let _close = CloseOnDrop(id);
         DispatchQueue::main().exec_async(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                show(mtm, id, &text, sender);
+                show(mtm, id, &text, &warning, sender);
             }
         });
         match tokio::time::timeout(TIMEOUT, receiver).await {
             Ok(Ok(choice)) => choice,
-            _ => ApprovalChoice::Deny,
+            _ => ApprovalChoice::NoAnswer,
         }
     }
 }
@@ -294,16 +328,33 @@ mod tests {
     #[test]
     fn ask_text_marks_client_as_claimed_and_always_as_global() {
         let text = ask_text(&ask("claude"));
-        for part in [
-            "自称",
-            "claude",
-            "TextEdit",
-            "com.a",
-            "/tmp/p",
-            "对本机所有程序生效",
-        ] {
+        for part in ["自称", "claude", "TextEdit", "com.a", "/tmp/p"] {
             assert!(text.contains(part), "{part} missing: {text}");
         }
+    }
+
+    #[test]
+    fn apps_with_a_built_in_terminal_are_called_out() {
+        for id in [
+            "com.microsoft.VSCode",
+            "com.jetbrains.intellij",
+            "dev.zed.Zed",
+        ] {
+            let mut a = ask("c");
+            a.app.bundle_id = Some(id.into());
+            assert!(warning_text(&a).contains("内置终端"), "{id}");
+        }
+        assert!(!warning_text(&ask("c")).contains("内置终端"));
+    }
+
+    #[test]
+    fn the_global_warning_is_not_part_of_the_caller_text() {
+        let long = "宽".repeat(500);
+        let mut a = ask(&long);
+        a.claimed_cwd = Some(long.clone());
+        assert!(!ask_text(&a).contains("所有程序"));
+        assert!(warning_text(&a).contains("对本机所有程序生效"));
+        assert!(ask_text(&a).chars().count() < 160, "{}", ask_text(&a));
     }
 
     #[test]

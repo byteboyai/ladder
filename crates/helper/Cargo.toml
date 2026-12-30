@@ -20,8 +20,8 @@ ladder-proto = { path = "../proto" }
 cua-driver-sdk = { git = "https://github.com/trycua/cua", rev = "abd063bfc1bab35bd52d8d76e760bc66746fb4f7" }
 screencapturekit = { version = "8.0.1", features = ["macos_15_0"] }
 core-foundation = "0.10"
-core-graphics = "0.24"
 ladder-codesign = { path = "../codesign" }
+libc = "0.2"
 dispatch2 = "0.3"
 objc2 = "0.6"
 objc2-app-kit = "0.3"

@@ -11,6 +11,8 @@ pub enum ApprovalChoice {
     ThisConnection,
     Always,
     Deny,
+    /// Nobody answered: refused this time, asked again next time.
+    NoAnswer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,7 +95,7 @@ impl<A: Approver> Gate<A> {
             return Verdict::Denied;
         }
         let verdict = match choice {
-            ApprovalChoice::Deny => Verdict::Denied,
+            ApprovalChoice::Deny | ApprovalChoice::NoAnswer => Verdict::Denied,
             ApprovalChoice::ThisConnection => Verdict::Allowed,
             ApprovalChoice::Always => {
                 // Failing to write leaves only this connection's grant below.
@@ -105,7 +107,7 @@ impl<A: Approver> Gate<A> {
         };
         // "Always" is answered from the store, so revoking it takes effect at once.
         let stored = choice == ApprovalChoice::Always && self::lock(&self.trust).is_trusted(app);
-        if !stored {
+        if !stored && choice != ApprovalChoice::NoAnswer {
             connections.answers.insert((conn, app.key()), verdict);
         }
         verdict
@@ -214,6 +216,16 @@ mod tests {
         assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
         assert_eq!(fake.asked(), 1);
         assert_eq!(gate.check(2, &a, "c", None).await, Verdict::Denied);
+        assert_eq!(fake.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_question_is_asked_again() {
+        let fake = Fake::new(ApprovalChoice::NoAnswer);
+        let gate = Gate::new(store("noanswer").1, fake.clone());
+        let a = app("com.a", "s");
+        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
+        assert_eq!(gate.check(1, &a, "c", None).await, Verdict::Denied);
         assert_eq!(fake.asked(), 2);
     }
 

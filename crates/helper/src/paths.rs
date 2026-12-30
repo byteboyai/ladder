@@ -4,15 +4,27 @@ use std::{
     fs::File,
     io,
     os::unix::{
+        ffi::OsStringExt,
         fs::{DirBuilderExt, PermissionsExt},
         net::UnixListener,
     },
     path::{Path, PathBuf},
 };
 
+/// The home directory comes from the user database, not `$HOME`: `open --env`
+/// could otherwise point the helper at someone else's trust file.
 pub fn state_dir() -> io::Result<PathBuf> {
-    let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is not set"))?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Ladder AI Helper"))
+    // SAFETY: `getpwuid` returns null or a record valid until the next call;
+    // this runs before any other thread looks users up.
+    let home = unsafe {
+        let user = libc::getpwuid(libc::getuid());
+        if user.is_null() || (*user).pw_dir.is_null() {
+            return Err(io::Error::other("this user has no home directory"));
+        }
+        std::ffi::CStr::from_ptr((*user).pw_dir).to_bytes().to_vec()
+    };
+    let home = PathBuf::from(std::ffi::OsString::from_vec(home));
+    Ok(home.join("Library/Application Support/Ladder AI Helper"))
 }
 
 /// The listening socket and the lock that keeps this the only daemon. Keep

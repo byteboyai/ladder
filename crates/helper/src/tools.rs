@@ -44,7 +44,9 @@ pub struct Failure {
 pub fn failure(code: ErrorCode) -> Failure {
     let message = match code {
         ErrorCode::Forbidden => "this app can never be viewed or operated",
-        ErrorCode::Denied => "the user did not approve access to this app",
+        ErrorCode::Denied => {
+            "access to this app was not approved; a refusal lasts until this MCP server restarts"
+        }
         ErrorCode::PermissionMissing => {
             "Ladder AI Helper needs Accessibility and Screen Recording in System Settings"
         }
@@ -125,7 +127,20 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
                     .clamp(1, MAX_ELEMENTS);
                 let _turn = self.turn.lock().await;
                 self.desktop.ready()?;
-                Ok(self.desktop.observe(&window, max).await?)
+                let output = self.desktop.observe(&window, max).await?;
+                // The user may have pressed stop while the capture ran.
+                check_stopped()?;
+                if output.images.is_empty() {
+                    // The driver reports a failed capture as success with text.
+                    self.desktop.ready()?;
+                    return Err(Failure {
+                        code: ErrorCode::Driver,
+                        message: "no screenshot could be taken of this window; if Screen \
+                                  Recording was just changed, quit and reopen Ladder AI Helper"
+                            .into(),
+                    });
+                }
+                Ok(output)
             }
             other => Err(Failure {
                 code: ErrorCode::Internal,

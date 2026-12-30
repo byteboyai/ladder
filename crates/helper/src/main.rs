@@ -39,11 +39,10 @@ fn serve() -> Result<(), String> {
         TrustStore::load(dir.join("trust.json")),
         ui::approval::AppKitApprover::default(),
     );
-    let helper = Arc::new(server::Helper::new(
-        desktop::CuaDesktop::new()?,
-        gate,
-        is_allowed_host,
-    ));
+    let helper = Arc::new(
+        server::Helper::new(desktop::CuaDesktop::new()?, gate, is_allowed_host)
+            .remember_stop_in(dir.join("stopped")),
+    );
     let listener = instance.listener.try_clone().map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let listener = tokio::net::UnixListener::from_std(listener).map_err(|e| e.to_string())?;
@@ -90,6 +89,15 @@ fn mcp_proxy() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    // Inherited settings could make the driver write screenshots to disk.
+    let inherited: Vec<_> = std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| name.to_string_lossy().starts_with("CUA_DRIVER_"))
+        .collect();
+    for name in inherited {
+        // SAFETY: the process is still single-threaded.
+        unsafe { std::env::remove_var(name) };
+    }
     // The driver must not phone home. Set before any thread exists.
     // SAFETY: the process is still single-threaded.
     unsafe { std::env::set_var("CUA_DRIVER_RS_TELEMETRY_ENABLED", "false") };

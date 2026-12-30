@@ -115,6 +115,20 @@ fn clicked(mtm: MainThreadMarker, id: u64, choice: ApprovalChoice) {
             let accepted = accepts_click(pending.shown.elapsed(), source, choice);
             if !accepted {
                 eprintln!("ladder: ignored a click on the approval window (source {source})");
+            } else if cfg!(debug_assertions) {
+                let event = NSApplication::sharedApplication(mtm).currentEvent();
+                let detail = event.and_then(|e| e.CGEvent()).map(|cg| {
+                    let field = |f| CGEvent::integer_value_field(Some(&cg), f);
+                    (
+                        field(CGEventField::EventSourceUnixProcessID),
+                        field(CGEventField::EventSourceStateID),
+                        CGEvent::location(Some(&cg)),
+                    )
+                });
+                eprintln!(
+                    "ladder: accepted {choice:?} after {:?}, source {source}, (pid, state, at) = {detail:?}",
+                    pending.shown.elapsed()
+                );
             }
             accepted
         })

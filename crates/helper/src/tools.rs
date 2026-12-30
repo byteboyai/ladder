@@ -50,6 +50,8 @@ pub trait Desktop: Send + Sync + 'static {
     fn launch(&self, app: &AppIdentity) -> impl Future<Output = Result<(), ErrorCode>> + Send;
     /// Whether typing into this window could reach a password field.
     fn may_hold_password(&self, window: &Window) -> impl Future<Output = bool> + Send;
+    /// Brings the app to the front, for the user to take over.
+    fn activate(&self, pid: i32);
     /// The app in front, to be handed back after input.
     fn front(&self) -> Option<i32>;
     /// Lets the app react, then puts `front` back if `pid` took its place.

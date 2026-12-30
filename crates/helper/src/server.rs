@@ -19,6 +19,7 @@ use tokio::{
 
 use crate::{
     journal,
+    publish::{Capture, Feed},
     tools::{Caller, Desktop, Failure, Tools, failure},
     ui::{approval::claim, menu::MenuModel},
 };
@@ -30,17 +31,32 @@ pub struct Helper<D, A: Approver> {
     stopped: AtomicBool,
     stop_marker: Option<PathBuf>,
     connections: AtomicU64,
+    capture: Arc<dyn Capture>,
+    quit: Box<dyn Fn() + Send + Sync>,
 }
 
 impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
-    pub fn new(desktop: D, gate: Gate<A>, is_controller: fn(&StdUnixStream) -> bool) -> Self {
+    pub fn new(
+        desktop: D,
+        gate: Gate<A>,
+        is_controller: fn(&StdUnixStream) -> bool,
+        capture: Arc<dyn Capture>,
+    ) -> Self {
         Self {
             tools: Tools::new(desktop, gate),
             is_controller,
             stopped: AtomicBool::new(false),
             stop_marker: None,
             connections: AtomicU64::new(1),
+            capture,
+            quit: Box::new(|| {}),
         }
+    }
+
+    /// How to end the process when the host asks for a fresh one.
+    pub fn quit_with(mut self, quit: impl Fn() + Send + Sync + 'static) -> Self {
+        self.quit = Box::new(quit);
+        self
     }
 }
 
@@ -85,6 +101,10 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
         self
     }
 }
+
+/// How often a subscribed controller's view is compared with what it was told.
+const TICK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 
 struct Session {
     conn: u64,
@@ -185,52 +205,126 @@ async fn handle<D: Desktop, A: Approver + 'static>(
     presence: Arc<Presence>,
 ) {
     let mut session: Option<Session> = None;
-    while let Some((id, request)) = requests.recv().await {
-        let (reply, close) = match (&session, request) {
-            (
-                None,
-                Request::Hello {
-                    version,
-                    role,
-                    client_name,
-                    cwd,
-                },
-            ) => {
-                if version != PROTOCOL_VERSION {
-                    (error(failure(ErrorCode::Version)), true)
-                } else if role == Role::Controller && !trusted_host {
-                    journal::record(&format!("conn={conn} refused the controller role"));
-                    (error(failure(ErrorCode::Forbidden)), true)
-                } else {
-                    journal::record(&format!(
-                        "conn={conn} hello role={role:?} client={}",
-                        claim(&client_name)
-                    ));
-                    session = Some(Session {
-                        conn,
-                        role,
-                        client: client_name,
-                        cwd,
-                    });
-                    let hello = Reply::Hello {
-                        version: PROTOCOL_VERSION,
-                        helper_version: env!("CARGO_PKG_VERSION").into(),
-                    };
-                    (hello, false)
-                }
+    // Set once a controller has subscribed.
+    let mut feed: Option<Feed> = None;
+    let mut tick = tokio::time::interval(TICK);
+    loop {
+        let mut out = Vec::new();
+        let (mut close, mut quit, mut refresh) = (false, false, false);
+        tokio::select! {
+            received = requests.recv() => {
+                let Some((id, request)) = received else {
+                    return;
+                };
+                let reply = match (&session, request) {
+                    (
+                        None,
+                        Request::Hello {
+                            version,
+                            role,
+                            client_name,
+                            cwd,
+                        },
+                    ) => {
+                        if version != PROTOCOL_VERSION {
+                            close = true;
+                            error(failure(ErrorCode::Version))
+                        } else if role == Role::Controller && !trusted_host {
+                            journal::record(&format!("conn={conn} refused the controller role"));
+                            close = true;
+                            error(failure(ErrorCode::Forbidden))
+                        } else {
+                            journal::record(&format!(
+                                "conn={conn} hello role={role:?} client={}",
+                                claim(&client_name)
+                            ));
+                            session = Some(Session {
+                                conn,
+                                role,
+                                client: client_name,
+                                cwd,
+                            });
+                            Reply::Hello {
+                                version: PROTOCOL_VERSION,
+                                helper_version: env!("CARGO_PKG_VERSION").into(),
+                            }
+                        }
+                    }
+                    // Anything before a successful hello, or a second hello, ends it.
+                    (None, _) | (Some(_), Request::Hello { .. }) => {
+                        close = true;
+                        error(failure(ErrorCode::Version))
+                    }
+                    (Some(session), request) if session.role == Role::Controller => match request {
+                        Request::Subscribe => {
+                            feed.get_or_insert_default();
+                            refresh = true;
+                            Reply::Ok
+                        }
+                        Request::Watch { window_id } => {
+                            feed.get_or_insert_default().watch(Some(window_id));
+                            refresh = true;
+                            Reply::Ok
+                        }
+                        Request::Unwatch => {
+                            if let Some(feed) = &mut feed {
+                                feed.watch(None);
+                            }
+                            Reply::Ok
+                        }
+                        Request::Show { window_id } => show(&helper, window_id).await,
+                        Request::Quit => {
+                            quit = true;
+                            Reply::Ok
+                        }
+                        other => answer(&helper, session, &presence, other).await,
+                    },
+                    (Some(session), request) => {
+                        answer(&helper, session, &presence, request).await
+                    }
+                };
+                out.push(Message::Reply { id, body: reply });
             }
-            // Anything before a successful hello, or a second hello, ends it.
-            (None, _) | (Some(_), Request::Hello { .. }) => {
-                (error(failure(ErrorCode::Version)), true)
+            _ = tick.tick(), if feed.is_some() => refresh = true,
+            alive = Feed::changed(&mut feed) => {
+                let newest = feed.as_mut().and_then(|f| f.newest(&helper.tools, alive));
+                out.extend(newest.map(|body| Message::Event { body }));
             }
-            (Some(session), request) => (answer(&helper, session, &presence, request).await, false),
-        };
-        let Ok(frame) = encode(&Message::Reply { id, body: reply }) else {
-            return;
-        };
-        if write.write_all(&frame).await.is_err() || close {
+        }
+        // After the reply, and before the next request is read, so that a
+        // window asked for is being watched by then.
+        if refresh && let Some(feed) = &mut feed {
+            let stopped = helper.stopped.load(Ordering::SeqCst);
+            let events = feed.tick(&helper.tools, &*helper.capture, stopped).await;
+            out.extend(events.into_iter().map(|body| Message::Event { body }));
+        }
+        for message in out {
+            let Ok(frame) = encode(&message) else {
+                return;
+            };
+            if write.write_all(&frame).await.is_err() {
+                return;
+            }
+        }
+        if quit {
+            // Not in the middle of someone's input.
+            let _turn = helper.tools.turn.lock().await;
+            (helper.quit)();
+        }
+        if close {
             return;
         }
+    }
+}
+
+async fn show<D: Desktop, A: Approver + 'static>(helper: &Helper<D, A>, window_id: u32) -> Reply {
+    match helper.tools.find(window_id).await {
+        Ok(window) if helper.tools.gate.is_visible(&window.app) => {
+            helper.tools.desktop.activate(window.pid);
+            Reply::Ok
+        }
+        Ok(_) => error(failure(ErrorCode::NoSuchWindow)),
+        Err(failed) => error(failed),
     }
 }
 
@@ -291,7 +385,7 @@ async fn answer<D: Desktop, A: Approver + 'static>(
             MenuModel::set_stopped(helper, false);
             Reply::Ok
         }
-        // Not served yet.
+        // Served in `handle`, which owns the feed.
         Request::Subscribe
         | Request::Watch { .. }
         | Request::Unwatch
@@ -312,9 +406,10 @@ fn error(failure: Failure) -> Reply {
 mod tests {
     use super::*;
     use crate::actions::{Action, Target};
+    use crate::publish::{Capture, FrameSink, Latest};
     use crate::tools::{Observation, Outcome, Window};
     use ladder_policy::{AppIdentity, ApprovalAsk, ApprovalChoice};
-    use ladder_proto::{Image, ToolOutput};
+    use ladder_proto::{Event, Frame, Image, NoFrames, ToolOutput};
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -341,6 +436,7 @@ mod tests {
         secure_after_return: bool,
         /// Inputs that were finished and handed the screen back.
         settled: usize,
+        activated: Vec<i32>,
         /// The name LaunchServices gives differs from the running app's.
         renamed_on_disk: bool,
     }
@@ -432,6 +528,9 @@ mod tests {
         async fn may_hold_password(&self, _window: &Window) -> bool {
             self.2.lock().unwrap().secure
         }
+        fn activate(&self, pid: i32) {
+            self.2.lock().unwrap().activated.push(pid);
+        }
         fn front(&self) -> Option<i32> {
             None
         }
@@ -501,6 +600,49 @@ mod tests {
         fault: Arc<Mutex<Fault>>,
         hands: Arc<Mutex<Hands>>,
         activity: Arc<crate::activity::Log>,
+        camera: Camera,
+        quits: Arc<AtomicUsize>,
+    }
+
+    /// A screen source the test feeds by hand.
+    #[derive(Clone, Default)]
+    struct Camera {
+        sink: Arc<Mutex<Option<FrameSink>>>,
+        dropped: Arc<AtomicUsize>,
+    }
+
+    struct Rolling(Arc<AtomicUsize>);
+
+    impl Drop for Rolling {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Capture for Camera {
+        fn watch(
+            &self,
+            _window_id: u32,
+            sink: FrameSink,
+        ) -> Result<Box<dyn Send + Sync>, ErrorCode> {
+            *self.sink.lock().unwrap() = Some(sink);
+            Ok(Box::new(Rolling(self.dropped.clone())))
+        }
+    }
+
+    impl Camera {
+        fn show(&self, seq: u64) {
+            let frame = Frame {
+                window_id: 1,
+                seq,
+                width: 100,
+                height: 50,
+                jpeg_base64: "AAAA".into(),
+            };
+            if let Some(sink) = self.sink.lock().unwrap().as_ref() {
+                let _ = sink.send(Some(Latest::Frame(frame)));
+            }
+        }
     }
 
     fn daemon(name: &str, choice: ApprovalChoice, controller: bool) -> Daemon {
@@ -514,11 +656,18 @@ mod tests {
         let asked = Arc::new(AtomicUsize::new(0));
         let fault = Arc::new(Mutex::new(Fault::None));
         let hands = Arc::new(Mutex::new(Hands::default()));
+        let camera = Camera::default();
+        let quits = Arc::new(AtomicUsize::new(0));
+        let quit = quits.clone();
         let helper = Helper::new(
             FakeDesktop(windows.clone(), fault.clone(), hands.clone()),
             Gate::new(Answer(choice, asked.clone())),
             if controller { |_| true } else { |_| false },
-        );
+            Arc::new(camera.clone()),
+        )
+        .quit_with(move || {
+            quit.fetch_add(1, Ordering::SeqCst);
+        });
         let listener = UnixListener::bind(&path).unwrap();
         let activity = helper.activity();
         let helper = Arc::new(helper);
@@ -532,6 +681,8 @@ mod tests {
             fault,
             hands,
             activity,
+            camera,
+            quits,
         }
     }
 
@@ -539,14 +690,49 @@ mod tests {
         stream: UnixStream,
         decoder: Decoder,
         id: u64,
+        /// Pushed while a reply was being waited for.
+        events: std::collections::VecDeque<Event>,
     }
 
     impl Client {
+        async fn message(&mut self) -> Message {
+            loop {
+                if let Some(message) = self.decoder.next().unwrap() {
+                    return message;
+                }
+                let mut chunk = [0; 4096];
+                let n = self.stream.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "daemon closed the connection");
+                self.decoder.push(&chunk[..n]);
+            }
+        }
+
+        /// The next pushed event that `wanted` accepts; others are dropped.
+        async fn event(&mut self, wanted: impl Fn(&Event) -> bool) -> Event {
+            let read = async {
+                loop {
+                    let event = match self.events.pop_front() {
+                        Some(event) => event,
+                        None => match self.message().await {
+                            Message::Event { body } => body,
+                            other => panic!("expected an event, got {other:?}"),
+                        },
+                    };
+                    if wanted(&event) {
+                        return event;
+                    }
+                }
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(5), read)
+                .await
+                .expect("no such event")
+        }
         async fn raw(daemon: &Daemon) -> Self {
             Self {
                 stream: UnixStream::connect(&daemon.path).await.unwrap(),
                 decoder: Decoder::new(),
                 id: 0,
+                events: Default::default(),
             }
         }
 
@@ -563,14 +749,14 @@ mod tests {
             self.stream.write_all(&frame).await.unwrap();
             let read = async {
                 loop {
-                    if let Some(Message::Reply { id, body }) = self.decoder.next().unwrap() {
-                        assert_eq!(id, self.id);
-                        return body;
+                    match self.message().await {
+                        Message::Event { body } => self.events.push_back(body),
+                        Message::Reply { id, body } => {
+                            assert_eq!(id, self.id);
+                            return body;
+                        }
+                        other => panic!("unexpected {other:?}"),
                     }
-                    let mut chunk = [0; 4096];
-                    let n = self.stream.read(&mut chunk).await.unwrap();
-                    assert!(n > 0, "daemon closed the connection");
-                    self.decoder.push(&chunk[..n]);
                 }
             };
             tokio::time::timeout(std::time::Duration::from_secs(5), read)
@@ -738,6 +924,7 @@ mod tests {
             ),
             Gate::new(Held(closed.clone())),
             |_| false,
+            Arc::new(Camera::default()),
         );
         tokio::spawn(run(UnixListener::bind(&path).unwrap(), Arc::new(helper)));
         let mut stream = UnixStream::connect(&path).await.unwrap();
@@ -781,6 +968,7 @@ mod tests {
                 FakeDesktop(Arc::default(), Arc::default(), Arc::default()),
                 Gate::new(Answer(ApprovalChoice::Deny, Arc::default())),
                 |_| false,
+                Arc::new(Camera::default()),
             )
             .remember_stop_in(file.clone())
         };
@@ -893,6 +1081,175 @@ mod tests {
         let entries = d.activity.since(1);
         assert_eq!(entries[0].at_permille, Some((500, 200)));
         assert_eq!(entries[1].at_permille, None);
+    }
+
+    /// A controller that is subscribed, and an agent that was let into window 1.
+    async fn watching(name: &str) -> (Daemon, Client, Client) {
+        let d = daemon(name, ApprovalChoice::ThisConnection, true);
+        let agent = looked(&d).await;
+        let mut host = Client::connect(&d, Role::Controller).await;
+        assert_eq!(host.call(Request::Subscribe).await, Reply::Ok);
+        (d, host, agent)
+    }
+
+    fn is_frame(event: &Event) -> bool {
+        matches!(event, Event::Frame(_))
+    }
+
+    fn is_no_frames(event: &Event) -> bool {
+        matches!(event, Event::NoFrames { .. })
+    }
+
+    async fn watch(host: &mut Client, window_id: u32) {
+        let reply = host.call(Request::Watch { window_id }).await;
+        assert_eq!(reply, Reply::Ok);
+    }
+
+    #[tokio::test]
+    async fn an_agent_cannot_subscribe_watch_show_or_quit() {
+        let d = daemon("agent-host", ApprovalChoice::ThisConnection, true);
+        let mut agent = Client::connect(&d, Role::Agent).await;
+        for request in [
+            Request::Subscribe,
+            Request::Watch { window_id: 1 },
+            Request::Unwatch,
+            Request::Show { window_id: 1 },
+            Request::Quit,
+        ] {
+            assert_eq!(code(agent.call(request).await), ErrorCode::Forbidden);
+        }
+        assert_eq!(d.quits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn subscribing_sends_status_windows_and_past_activity() {
+        let (_d, mut host, _agent) = watching("subscribe").await;
+        let status = host.event(|e| matches!(e, Event::Status(_))).await;
+        assert!(matches!(status, Event::Status(s) if !s.stopped && !s.asking));
+        let Event::Windows(windows) = host.event(|e| matches!(e, Event::Windows(_))).await else {
+            unreachable!()
+        };
+        // Only the approved app's window, not the terminal's.
+        assert_eq!(windows.iter().map(|w| w.window_id).collect::<Vec<_>>(), [1]);
+        let past = host.event(|e| matches!(e, Event::Activity(_))).await;
+        assert!(matches!(past, Event::Activity(a) if a.tool == "computer_observe"));
+    }
+
+    #[tokio::test]
+    async fn an_unapproved_window_cannot_be_watched() {
+        let (d, mut host, _agent) = watching("unapproved").await;
+        watch(&mut host, 2).await;
+        let said = host.event(is_no_frames).await;
+        assert_eq!(
+            said,
+            Event::NoFrames {
+                window_id: 2,
+                reason: NoFrames::NotApproved
+            }
+        );
+        assert!(d.camera.sink.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn frames_stop_when_the_approving_agent_leaves() {
+        let (d, mut host, agent) = watching("leaves").await;
+        watch(&mut host, 1).await;
+        d.camera.show(1);
+        host.event(is_frame).await;
+        drop(agent);
+        let said = host.event(is_no_frames).await;
+        assert!(matches!(
+            said,
+            Event::NoFrames {
+                reason: NoFrames::NotApproved,
+                ..
+            }
+        ));
+        assert_eq!(d.camera.dropped.load(Ordering::SeqCst), 1);
+        d.camera.show(2);
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        d.menu.set_stopped(true);
+        // Whatever comes next is not a frame.
+        let next = host.event(|_| true).await;
+        assert!(!is_frame(&next), "{next:?}");
+    }
+
+    #[tokio::test]
+    async fn a_reused_window_id_of_another_app_is_gone() {
+        let (d, mut host, _agent) = watching("reused").await;
+        watch(&mut host, 1).await;
+        d.windows.lock().unwrap()[0] = window(1, "com.other");
+        let said = host.event(is_no_frames).await;
+        assert!(matches!(
+            said,
+            Event::NoFrames {
+                reason: NoFrames::Gone,
+                ..
+            }
+        ));
+        assert_eq!(d.camera.dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_slow_controller_gets_only_the_newest_frame() {
+        let (d, mut host, _agent) = watching("slow-host").await;
+        watch(&mut host, 1).await;
+        for seq in 1..=100 {
+            d.camera.show(seq);
+        }
+        let first = host.event(is_frame).await;
+        assert!(
+            matches!(&first, Event::Frame(f) if f.seq == 100),
+            "{first:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_keeps_frames_but_refuses_actions() {
+        let (d, mut host, mut agent) = watching("stopped-watch").await;
+        watch(&mut host, 1).await;
+        assert_eq!(host.call(Request::Stop).await, Reply::Ok);
+        d.camera.show(7);
+        host.event(is_frame).await;
+        let refused = agent.tool("computer_click", CLICK).await;
+        assert_eq!(code(refused), ErrorCode::Stopped);
+    }
+
+    #[tokio::test]
+    async fn show_activates_only_an_approved_app() {
+        let (d, mut host, _agent) = watching("show").await;
+        assert_eq!(host.call(Request::Show { window_id: 1 }).await, Reply::Ok);
+        let refused = host.call(Request::Show { window_id: 2 }).await;
+        assert_eq!(code(refused), ErrorCode::NoSuchWindow);
+        assert_eq!(d.hands.lock().unwrap().activated, [1]);
+    }
+
+    #[tokio::test]
+    async fn leaving_controller_drops_the_capture() {
+        let (d, mut host, _agent) = watching("host-leaves").await;
+        watch(&mut host, 1).await;
+        drop(host);
+        for _ in 0..100 {
+            if d.camera.dropped.load(Ordering::SeqCst) == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the capture was kept");
+    }
+
+    #[tokio::test]
+    async fn quit_replies_before_exiting() {
+        let d = daemon("quit", ApprovalChoice::ThisConnection, true);
+        let mut host = Client::connect(&d, Role::Controller).await;
+        assert_eq!(host.call(Request::Quit).await, Reply::Ok);
+        for _ in 0..100 {
+            if d.quits.load(Ordering::SeqCst) == 1 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("did not quit");
     }
 
     async fn looked(d: &Daemon) -> Client {

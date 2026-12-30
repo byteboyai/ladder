@@ -376,6 +376,10 @@ impl Desktop for CuaDesktop {
             .unwrap_or(true)
     }
 
+    fn activate(&self, pid: i32) {
+        focus::activate(pid);
+    }
+
     fn front(&self) -> Option<i32> {
         focus::frontmost_pid()
     }

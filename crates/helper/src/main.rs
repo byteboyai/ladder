@@ -1,12 +1,14 @@
 mod act;
 mod actions;
 mod activity;
+mod capture;
 mod desktop;
 mod focus;
 mod journal;
 mod mcp;
 mod paths;
 mod permissions;
+mod publish;
 mod server;
 mod tools;
 mod tree;
@@ -45,8 +47,17 @@ fn serve() -> Result<(), String> {
     let _guard = runtime.enter();
     let gate = Gate::new(ui::approval::AppKitApprover::default());
     let helper = Arc::new(
-        server::Helper::new(desktop::CuaDesktop::new()?, gate, is_allowed_host)
-            .remember_stop_in(dir.join("stopped")),
+        server::Helper::new(
+            desktop::CuaDesktop::new()?,
+            gate,
+            is_allowed_host,
+            Arc::new(capture::ScreenCapture),
+        )
+        .remember_stop_in(dir.join("stopped"))
+        .quit_with(|| {
+            journal::record("quit, asked by the host");
+            std::process::exit(0);
+        }),
     );
     let listener = instance.listener.try_clone().map_err(|e| e.to_string())?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;

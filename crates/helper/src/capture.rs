@@ -1,7 +1,8 @@
 //! Frames of one window, from ScreenCaptureKit. Nothing is written to disk.
 
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 
@@ -17,7 +18,39 @@ use screencapturekit::{
     },
 };
 
+use crate::journal;
 use crate::publish::{Capture, FrameSink, Latest};
+
+/// What one stream delivered, for the journal. Counts and states only.
+#[derive(Default)]
+struct Tally {
+    samples: AtomicU64,
+    skipped: AtomicU64,
+    unreadable: AtomicU64,
+    frames: AtomicU64,
+    /// The first sample that gave no frame has been written down.
+    told: AtomicBool,
+}
+
+impl Tally {
+    fn summary(&self) -> String {
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        format!(
+            "samples={} skipped={} unreadable={} frames={}",
+            count(&self.samples),
+            count(&self.skipped),
+            count(&self.unreadable),
+            count(&self.frames)
+        )
+    }
+
+    fn miss(&self, counter: &AtomicU64, window_id: u32, why: &str) {
+        counter.fetch_add(1, Ordering::Relaxed);
+        if !self.told.swap(true, Ordering::Relaxed) {
+            journal::record(&format!("capture window={window_id} no frame: {why}"));
+        }
+    }
+}
 
 /// The longer side of a frame, at most.
 const LONG_EDGE: u32 = 1600;
@@ -76,12 +109,17 @@ impl Capture for ScreenCapture {
         std::thread::Builder::new()
             .name("capture".into())
             .spawn(move || match start(window_id, pid, sink.clone()) {
-                Ok(stream) => {
+                Ok((stream, tally)) => {
                     // Ends when the sender is dropped.
                     let _ = stop.recv();
                     let _ = stream.stop_capture();
+                    journal::record(&format!(
+                        "capture window={window_id} stopped {}",
+                        tally.summary()
+                    ));
                 }
                 Err(why) => {
+                    journal::record(&format!("capture window={window_id} failed: {why:?}"));
                     let _ = sink.send(Some(Latest::None(why)));
                 }
             })
@@ -90,7 +128,7 @@ impl Capture for ScreenCapture {
     }
 }
 
-fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<SCStream, NoFrames> {
+fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<(SCStream, Arc<Tally>), NoFrames> {
     let content = SCShareableContent::create()
         .with_on_screen_windows_only(false)
         .get()
@@ -124,34 +162,48 @@ fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<SCStream, NoFrames
         .with_queue_depth(3)
         .with_minimum_frame_interval(&CMTime::new(1, FRAMES_PER_SECOND));
     let failed = sink.clone();
-    let callbacks = StreamCallbacks::new().on_error(move |_| {
+    let callbacks = StreamCallbacks::new().on_error(move |error| {
+        journal::record(&format!("capture window={window_id} stream error: {error}"));
         let _ = failed.send(Some(Latest::None(NoFrames::Failed)));
     });
     let mut stream = SCStream::new_with_delegate(&filter, &configuration, callbacks);
-    let count = AtomicU64::new(0);
+    let tally = Arc::new(Tally::default());
+    let seen = tally.clone();
     let registered = stream.add_output_handler(
         move |sample: screencapturekit::cm::CMSampleBuffer, _: SCStreamOutputType| {
             // Idle and blank samples carry nothing new.
+            seen.samples.fetch_add(1, Ordering::Relaxed);
+            let status = sample.frame_status();
             if !matches!(
-                sample.frame_status(),
+                status,
                 Some(SCFrameStatus::Complete | SCFrameStatus::Started)
             ) {
+                seen.miss(&seen.skipped, window_id, &format!("status={status:?}"));
                 return;
             }
             let Some(buffer) = sample.image_buffer() else {
+                seen.miss(&seen.unreadable, window_id, "no image buffer");
                 return;
             };
             let Ok(pixels) = buffer.lock_read_only() else {
+                seen.miss(&seen.unreadable, window_id, "buffer not locked");
                 return;
             };
             let (width, height) = (pixels.width() as u32, pixels.height() as u32);
             let Some(jpeg_base64) = jpeg(pixels.as_slice(), width, height, pixels.bytes_per_row())
             else {
+                seen.miss(&seen.unreadable, window_id, "not encoded");
                 return;
             };
+            let seq = seen.frames.fetch_add(1, Ordering::Relaxed) + 1;
+            if seq == 1 {
+                journal::record(&format!(
+                    "capture window={window_id} first frame {width}x{height}"
+                ));
+            }
             let _ = sink.send(Some(Latest::Frame(Frame {
                 window_id,
-                seq: count.fetch_add(1, Ordering::Relaxed) + 1,
+                seq,
                 width,
                 height,
                 jpeg_base64,
@@ -161,7 +213,10 @@ fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<SCStream, NoFrames
     );
     registered.ok_or(NoFrames::Failed)?;
     stream.start_capture().map_err(|_| NoFrames::Failed)?;
-    Ok(stream)
+    journal::record(&format!(
+        "capture window={window_id} started {width}x{height}"
+    ));
+    Ok((stream, tally))
 }
 
 #[cfg(test)]

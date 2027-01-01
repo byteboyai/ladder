@@ -276,11 +276,13 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
             images: Vec::new(),
             is_error: refused,
         };
-        if !now.iter().any(|w| same_owner(w, window)) {
+        // As it is now: the action may have changed its size, and the next one is
+        // checked against what this look records.
+        let Some(window) = now.iter().find(|w| same_owner(w, window)) else {
             self.forget(caller.conn, window.window_id);
             output.text.push_str("the window is gone\n");
             return Ok(output);
-        }
+        };
         match self.look(caller.conn, window, None).await {
             Ok(view) => {
                 output.text.push_str(&view.text);

@@ -441,6 +441,7 @@ mod tests {
         secure_after_click: bool,
         closes_window: bool,
         opens_window: bool,
+        resizes_window: bool,
         slow: bool,
         refuses: bool,
         launched: Vec<String>,
@@ -514,6 +515,14 @@ mod tests {
             let mut windows = self.0.lock().unwrap();
             if hands.closes_window {
                 windows.retain(|w| w.window_id != window.window_id);
+            }
+            if hands.resizes_window {
+                for w in windows
+                    .iter_mut()
+                    .filter(|w| w.window_id == window.window_id)
+                {
+                    w.size = (80, 50);
+                }
             }
             if hands.opens_window {
                 let mut new = window.clone();
@@ -1712,6 +1721,17 @@ mod tests {
         // The new look is what the next action is checked against.
         output(client.tool("computer_click", CLICK).await);
         assert_eq!(done(&d).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_look_after_a_resizing_click_is_good_for_the_next_one() {
+        let d = daemon("resized-by-click", ApprovalChoice::ThisConnection, false);
+        let mut client = looked(&d).await;
+        d.hands.lock().unwrap().resizes_window = true;
+        output(client.tool("computer_click", CLICK).await);
+        let out = output(client.tool("computer_click", CLICK).await);
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(done(&d).len(), 2);
     }
 
     fn typed(d: &Daemon) -> Vec<String> {

@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 
 use crate::{
     actions::{Action, Button, Direction, Modifier, Target},
-    focus, journal, permissions,
+    focus,
+    identity_cache::{PerProcess, instance},
+    journal, permissions,
     tools::{Desktop, Observation, Outcome, Window},
 };
 
@@ -243,12 +245,16 @@ fn identify(pid: i32) -> Option<AppIdentity> {
 
 pub struct CuaDesktop {
     driver: Arc<CuaDriver>,
+    identities: PerProcess<AppIdentity>,
 }
 
 impl CuaDesktop {
     pub fn new() -> Result<Self, String> {
         let driver = CuaDriver::create(None).map_err(|e| e.to_string())?;
-        Ok(Self { driver })
+        Ok(Self {
+            driver,
+            identities: PerProcess::default(),
+        })
     }
 
     async fn call(&self, name: &str, args: serde_json::Value) -> Result<ToolResult, ErrorCode> {
@@ -270,11 +276,16 @@ impl Desktop for CuaDesktop {
             .as_deref()
             .and_then(parse_windows)
             .ok_or(ErrorCode::Driver)?;
+        self.identities
+            .keep(|pid| raw.iter().any(|window| window.pid == pid));
         let mut apps = HashMap::new();
         Ok(raw
             .into_iter()
             .filter_map(|w| {
-                let app = apps.entry(w.pid).or_insert_with(|| identify(w.pid));
+                let app = apps.entry(w.pid).or_insert_with(|| {
+                    self.identities
+                        .get(w.pid, instance(w.pid), || identify(w.pid))
+                });
                 Some(Window {
                     window_id: w.window_id,
                     pid: w.pid,

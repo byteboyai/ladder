@@ -4,6 +4,7 @@ mod activity;
 mod capture;
 mod desktop;
 mod focus;
+mod identity_cache;
 mod journal;
 mod mcp;
 mod paths;

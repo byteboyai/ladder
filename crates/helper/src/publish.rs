@@ -5,6 +5,7 @@ use ladder_policy::{AppIdentity, Approver};
 use ladder_proto::{ErrorCode, Event, Frame, NoFrames, Status, WindowInfo};
 use tokio::sync::watch;
 
+use crate::journal;
 use crate::tools::{Desktop, Tools, Window};
 use crate::ui::approval::claim;
 
@@ -151,6 +152,7 @@ impl Feed {
         };
         if tools.desktop.minimized(watched.pid, window_id).await {
             if watched.source.take().is_some() {
+                journal::record(&format!("watch window={window_id} went into the Dock"));
                 events.push(no_frames(window_id, NoFrames::Minimized));
             }
         } else if watched.source.is_none() || watched.size != window.size {
@@ -178,6 +180,7 @@ impl Feed {
             return;
         }
         let source = if tools.desktop.minimized(window.pid, window_id).await {
+            journal::record(&format!("watch window={window_id} is in the Dock"));
             events.push(no_frames(window_id, NoFrames::Minimized));
             None
         } else {

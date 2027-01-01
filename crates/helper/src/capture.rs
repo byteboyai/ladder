@@ -70,6 +70,15 @@ pub fn fit(width: u32, height: u32, long_edge: u32) -> (u32, u32) {
     (scale(width).max(1), scale(height).max(1))
 }
 
+/// Idle and blank samples carry nothing new. A status that cannot be read
+/// decides nothing: such samples have no image, which is checked next.
+fn may_hold_picture(status: Option<SCFrameStatus>) -> bool {
+    matches!(
+        status,
+        None | Some(SCFrameStatus::Complete | SCFrameStatus::Started)
+    )
+}
+
 /// Rows of `bytes_per_row` bytes, the first `width * 4` of each being pixels.
 fn jpeg(bgra: &[u8], width: u32, height: u32, bytes_per_row: usize) -> Option<String> {
     let row = width as usize * 4;
@@ -171,13 +180,9 @@ fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<(SCStream, Arc<Tal
     let seen = tally.clone();
     let registered = stream.add_output_handler(
         move |sample: screencapturekit::cm::CMSampleBuffer, _: SCStreamOutputType| {
-            // Idle and blank samples carry nothing new.
             seen.samples.fetch_add(1, Ordering::Relaxed);
             let status = sample.frame_status();
-            if !matches!(
-                status,
-                Some(SCFrameStatus::Complete | SCFrameStatus::Started)
-            ) {
+            if !may_hold_picture(status) {
                 seen.miss(&seen.skipped, window_id, &format!("status={status:?}"));
                 return;
             }
@@ -229,6 +234,22 @@ mod tests {
         assert_eq!(fit(3200, 1800, 1600), (1600, 900));
         assert_eq!(fit(1000, 4000, 1600), (400, 1600));
         assert_eq!(fit(0, 10, 1600), (0, 0));
+    }
+
+    /// screencapturekit 8.0.1 reports no status at all on a real stream.
+    #[test]
+    fn a_sample_without_a_status_may_still_hold_a_picture() {
+        assert!(may_hold_picture(None));
+        assert!(may_hold_picture(Some(SCFrameStatus::Complete)));
+        assert!(may_hold_picture(Some(SCFrameStatus::Started)));
+        for status in [
+            SCFrameStatus::Idle,
+            SCFrameStatus::Blank,
+            SCFrameStatus::Suspended,
+            SCFrameStatus::Stopped,
+        ] {
+            assert!(!may_hold_picture(Some(status)), "{status:?}");
+        }
     }
 
     #[test]

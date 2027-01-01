@@ -334,10 +334,11 @@ impl ServerHandler for Proxy {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
+        // From the request itself, or else from the handshake: newer clients
+        // send no handshake.
         let client = context
-            .peer
-            .peer_info()
-            .map_or_else(|| "unknown".into(), |i| i.client_info.name.clone());
+            .client_info()
+            .map_or_else(|| "unknown".into(), |i| i.name);
         let args = serde_json::Value::Object(request.arguments.unwrap_or_default()).to_string();
         let result = tokio::select! {
             result = self.call(&client, &request.name, args) => result,
@@ -541,6 +542,89 @@ mod tests {
             "{}",
             text(&result)
         );
+    }
+
+    /// The name the helper is told when `messages` are fed to the MCP server.
+    async fn announced(name: &str, messages: &[serde_json::Value]) -> String {
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let socket = socket(name);
+        let instance = prepare_socket(&socket).unwrap();
+        let listener = instance.listener.try_clone().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let listener = UnixListener::from_std(listener).unwrap();
+        let (told, mut heard) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut decoder = Decoder::new();
+            let mut chunk = [0; 4096];
+            loop {
+                while let Some(Message::Request { body, .. }) = decoder.next().unwrap() {
+                    if let Request::Hello { client_name, .. } = body {
+                        told.send(client_name).await.unwrap();
+                    }
+                }
+                match stream.read(&mut chunk).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => decoder.push(&chunk[..n]),
+                }
+            }
+        });
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let proxy = Proxy::new(socket, || Ok(()));
+        tokio::spawn(async move {
+            if let Ok(service) = proxy.serve(server).await {
+                let _ = service.waiting().await;
+            }
+        });
+        let (read, mut write) = tokio::io::split(client);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(_)) = lines.next_line().await {}
+        });
+        for message in messages {
+            let line = format!("{message}\n");
+            write.write_all(line.as_bytes()).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+            .await
+            .expect("no hello")
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_client_is_named_from_its_handshake() {
+        let heard = announced(
+            "legacy-name",
+            &[
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                    "protocolVersion":"2025-06-18","capabilities":{},
+                    "clientInfo":{"name":"old-agent","version":"1"}}}),
+                serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+                serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{
+                    "name":"computer_list_windows","arguments":{}}}),
+            ],
+        )
+        .await;
+        assert_eq!(heard, "old-agent");
+    }
+
+    /// Without a handshake the name comes with each request.
+    #[tokio::test]
+    async fn a_client_without_a_handshake_is_named_from_the_request() {
+        let heard = announced(
+            "request-name",
+            &[
+                serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{
+                "name":"computer_list_windows","arguments":{},
+                "_meta":{
+                    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientInfo":{"name":"new-agent","version":"1"},
+                    "io.modelcontextprotocol/clientCapabilities":{}}}}),
+            ],
+        )
+        .await;
+        assert_eq!(heard, "new-agent");
     }
 
     #[tokio::test]

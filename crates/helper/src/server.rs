@@ -331,7 +331,7 @@ async fn handle<D: Desktop, A: Approver + 'static>(
 async fn show<D: Desktop, A: Approver + 'static>(helper: &Helper<D, A>, window_id: u32) -> Reply {
     match helper.tools.find(window_id).await {
         Ok(window) if helper.tools.gate.is_visible(&window.app) => {
-            helper.tools.desktop.activate(window.pid);
+            helper.tools.desktop.activate(window.pid, window_id);
             Reply::Ok
         }
         Ok(_) => error(failure(ErrorCode::NoSuchWindow)),
@@ -448,7 +448,7 @@ mod tests {
         secure_after_return: bool,
         /// Inputs that were finished and handed the screen back.
         settled: usize,
-        activated: Vec<i32>,
+        activated: Vec<(i32, u32)>,
         /// How often the windows were listed.
         listed: usize,
         minimized: bool,
@@ -555,8 +555,8 @@ mod tests {
         async fn minimized(&self, _pid: i32, _window_id: u32) -> bool {
             self.2.lock().unwrap().minimized
         }
-        fn activate(&self, pid: i32) {
-            self.2.lock().unwrap().activated.push(pid);
+        fn activate(&self, pid: i32, window_id: u32) {
+            self.2.lock().unwrap().activated.push((pid, window_id));
         }
         fn front(&self) -> Option<i32> {
             None
@@ -1274,7 +1274,7 @@ mod tests {
         assert_eq!(host.call(Request::Show { window_id: 1 }).await, Reply::Ok);
         let refused = host.call(Request::Show { window_id: 2 }).await;
         assert_eq!(code(refused), ErrorCode::NoSuchWindow);
-        assert_eq!(d.hands.lock().unwrap().activated, [1]);
+        assert_eq!(d.hands.lock().unwrap().activated, [(1, 1)]);
     }
 
     #[tokio::test]

@@ -382,7 +382,8 @@ impl Desktop for CuaDesktop {
             .unwrap_or(false)
     }
 
-    fn activate(&self, pid: i32) {
+    fn activate(&self, pid: i32, window_id: u32) {
+        focus::unminimize(pid, window_id);
         focus::activate(pid);
     }
 

@@ -29,6 +29,11 @@ unsafe extern "C" {
         attribute: CFStringRef,
         value: *mut CFTypeRef,
     ) -> i32;
+    fn AXUIElementSetAttributeValue(
+        element: CFTypeRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> i32;
     fn AXUIElementSetMessagingTimeout(element: CFTypeRef, seconds: f32) -> i32;
     /// Private, and what the driver itself uses to match windows.
     fn _AXUIElementGetWindow(element: CFTypeRef, window_id: *mut u32) -> i32;
@@ -162,6 +167,22 @@ pub fn is_minimized(pid: i32, window_id: u32) -> bool {
         .and_then(|window| attribute(&window, "AXMinimized").ok().flatten())
         .and_then(|value| value.downcast::<CFBoolean>())
         .is_some_and(bool::from)
+}
+
+/// Takes the window out of the Dock; nothing happens when it cannot be found.
+pub fn unminimize(pid: i32, window_id: u32) {
+    let Some(window) = application(pid).and_then(|app| find_window(&app, window_id)) else {
+        return;
+    };
+    let name = CFString::from_static_string("AXMinimized");
+    // SAFETY: a live element, attribute name and boolean.
+    unsafe {
+        AXUIElementSetAttributeValue(
+            window.as_CFTypeRef(),
+            name.as_concrete_TypeRef(),
+            CFBoolean::false_value().as_CFTypeRef(),
+        )
+    };
 }
 
 fn scan_window(pid: i32, window_id: u32) -> Scan {

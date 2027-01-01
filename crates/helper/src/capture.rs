@@ -64,13 +64,18 @@ pub struct ScreenCapture;
 struct Running(#[allow(dead_code)] mpsc::Sender<()>);
 
 impl Capture for ScreenCapture {
-    fn watch(&self, window_id: u32, sink: FrameSink) -> Result<Box<dyn Send + Sync>, ErrorCode> {
+    fn watch(
+        &self,
+        window_id: u32,
+        pid: i32,
+        sink: FrameSink,
+    ) -> Result<Box<dyn Send + Sync>, ErrorCode> {
         // Setting a stream up blocks, so it gets a thread, which then waits to
         // be told to stop.
         let (running, stop) = mpsc::channel();
         std::thread::Builder::new()
             .name("capture".into())
-            .spawn(move || match start(window_id, sink.clone()) {
+            .spawn(move || match start(window_id, pid, sink.clone()) {
                 Ok(stream) => {
                     // Ends when the sender is dropped.
                     let _ = stop.recv();
@@ -85,7 +90,7 @@ impl Capture for ScreenCapture {
     }
 }
 
-fn start(window_id: u32, sink: FrameSink) -> Result<SCStream, NoFrames> {
+fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<SCStream, NoFrames> {
     let content = SCShareableContent::create()
         .with_on_screen_windows_only(false)
         .get()
@@ -93,7 +98,12 @@ fn start(window_id: u32, sink: FrameSink) -> Result<SCStream, NoFrames> {
     let window = content
         .windows()
         .into_iter()
-        .find(|w| w.window_id() == window_id)
+        // Ids are reused, so the owner has to match too.
+        .find(|w| {
+            w.window_id() == window_id
+                && w.owning_application()
+                    .is_some_and(|app| app.process_id() == pid)
+        })
         .ok_or(NoFrames::Gone)?;
     let filter = SCContentFilter::create().with_window(&window).build();
     let scale = f64::from(filter.point_pixel_scale()).max(1.0);
@@ -119,7 +129,7 @@ fn start(window_id: u32, sink: FrameSink) -> Result<SCStream, NoFrames> {
     });
     let mut stream = SCStream::new_with_delegate(&filter, &configuration, callbacks);
     let count = AtomicU64::new(0);
-    stream.add_output_handler(
+    let registered = stream.add_output_handler(
         move |sample: screencapturekit::cm::CMSampleBuffer, _: SCStreamOutputType| {
             // Idle and blank samples carry nothing new.
             if !matches!(
@@ -149,6 +159,7 @@ fn start(window_id: u32, sink: FrameSink) -> Result<SCStream, NoFrames> {
         },
         SCStreamOutputType::Screen,
     );
+    registered.ok_or(NoFrames::Failed)?;
     stream.start_capture().map_err(|_| NoFrames::Failed)?;
     Ok(stream)
 }

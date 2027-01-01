@@ -106,6 +106,9 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
 const TICK: std::time::Duration =
     std::time::Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 
+/// No more requests are taken up from a host that has this much left to read.
+const MAX_PENDING: usize = 16 * 1024 * 1024;
+
 /// Between answering `quit` and doing it.
 const QUIT_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -210,14 +213,30 @@ async fn handle<D: Desktop, A: Approver + 'static>(
     let mut session: Option<Session> = None;
     // Set once a controller has subscribed.
     let mut feed: Option<Feed> = None;
+    // Written as the host takes it, so that a slow one never keeps `Stop` from
+    // being read. While anything is waiting, no frames or ticks are taken up.
+    let mut pending: Vec<u8> = Vec::new();
+    let mut written = 0;
     let mut tick = tokio::time::interval(TICK);
     // Ticks missed while a slow host was being written to are not made up.
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let mut out = Vec::new();
         let (mut close, mut quit, mut refresh) = (false, false, false);
+        let idle = written == pending.len();
         tokio::select! {
-            received = requests.recv() => {
+            sent = write.write(&pending[written..]), if !idle => {
+                let Ok(sent @ 1..) = sent else {
+                    return;
+                };
+                written += sent;
+                if written == pending.len() {
+                    pending.clear();
+                    written = 0;
+                }
+                continue;
+            }
+            received = requests.recv(), if pending.len() - written < MAX_PENDING => {
                 let Some((id, request)) = received else {
                     return;
                 };
@@ -290,8 +309,8 @@ async fn handle<D: Desktop, A: Approver + 'static>(
                 };
                 out.push(Message::Reply { id, body: reply });
             }
-            _ = tick.tick(), if feed.is_some() => refresh = true,
-            alive = Feed::changed(&mut feed) => {
+            _ = tick.tick(), if idle && feed.is_some() => refresh = true,
+            alive = Feed::changed(&mut feed), if idle => {
                 let newest = feed.as_mut().and_then(|f| f.newest(&helper.tools, alive));
                 out.extend(newest.map(|body| Message::Event { body }));
             }
@@ -318,11 +337,10 @@ async fn handle<D: Desktop, A: Approver + 'static>(
             let Ok(frame) = encode(&message) else {
                 return;
             };
-            if write.write_all(&frame).await.is_err() {
-                return;
-            }
+            pending.extend_from_slice(&frame);
         }
         if close {
+            let _ = write.write_all(&pending[written..]).await;
             return;
         }
     }
@@ -637,6 +655,8 @@ mod tests {
         sink: Arc<Mutex<Option<FrameSink>>>,
         dropped: Arc<AtomicUsize>,
         started: Arc<AtomicUsize>,
+        /// The process the last source was asked for.
+        owner: Arc<AtomicUsize>,
     }
 
     struct Rolling(Arc<AtomicUsize>);
@@ -651,8 +671,10 @@ mod tests {
         fn watch(
             &self,
             _window_id: u32,
+            pid: i32,
             sink: FrameSink,
         ) -> Result<Box<dyn Send + Sync>, ErrorCode> {
+            self.owner.store(pid as usize, Ordering::SeqCst);
             *self.sink.lock().unwrap() = Some(sink);
             self.started.fetch_add(1, Ordering::SeqCst);
             Ok(Box::new(Rolling(self.dropped.clone())))
@@ -1169,6 +1191,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_source_is_asked_for_the_owner_of_the_window() {
+        let (d, mut host, _agent) = watching("owner").await;
+        watch(&mut host, 1).await;
+        assert_eq!(d.camera.owner.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
     async fn an_unapproved_window_cannot_be_watched() {
         let (d, mut host, _agent) = watching("unapproved").await;
         watch(&mut host, 2).await;
@@ -1255,6 +1284,69 @@ mod tests {
             matches!(&first, Event::Frame(f) if f.seq == 100),
             "{first:?}"
         );
+    }
+
+    /// The stream of a window that closes often errors before the window list
+    /// has been looked at again.
+    #[tokio::test]
+    async fn a_closed_window_whose_source_failed_first_is_gone() {
+        let (d, mut host, _agent) = watching("closed-fails").await;
+        watch(&mut host, 1).await;
+        let sink = d.camera.sink.lock().unwrap().take().unwrap();
+        d.windows.lock().unwrap().remove(0);
+        sink.send(Some(Latest::None(NoFrames::Failed))).unwrap();
+        let said = host.event(is_no_frames).await;
+        assert_eq!(
+            said,
+            Event::NoFrames {
+                window_id: 1,
+                reason: NoFrames::Gone
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_source_that_fails_for_an_open_window_still_says_failed() {
+        let (d, mut host, _agent) = watching("open-fails").await;
+        watch(&mut host, 1).await;
+        drop(d.camera.sink.lock().unwrap().take().unwrap());
+        let said = host.event(is_no_frames).await;
+        assert_eq!(
+            said,
+            Event::NoFrames {
+                window_id: 1,
+                reason: NoFrames::Failed
+            }
+        );
+        assert_eq!(d.camera.started.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn stop_is_heard_while_a_frame_waits_to_be_read() {
+        let (d, mut host, mut agent) = watching("stop-behind").await;
+        watch(&mut host, 1).await;
+        // Far more than a socket holds, and the host reads none of it.
+        d.camera.show_sized(1, 4 * 1024 * 1024);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let frame = encode(&Message::Request {
+            id: 99,
+            body: Request::Stop,
+        })
+        .unwrap();
+        host.stream.write_all(&frame).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let refused = agent.tool("computer_click", CLICK).await;
+        assert_eq!(code(refused), ErrorCode::Stopped);
+    }
+
+    #[tokio::test]
+    async fn titles_are_cleaned_before_the_host_sees_them() {
+        let (d, mut host, _agent) = watching("titles").await;
+        d.windows.lock().unwrap()[0].title = "a\nb\u{202e}c".into();
+        let cleaned = host
+            .event(|e| matches!(e, Event::Windows(w) if w.iter().any(|w| w.title == "abc")))
+            .await;
+        assert!(matches!(cleaned, Event::Windows(_)));
     }
 
     #[tokio::test]

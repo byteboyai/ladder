@@ -6,11 +6,17 @@ use ladder_proto::{ErrorCode, Event, Frame, NoFrames, Status, WindowInfo};
 use tokio::sync::watch;
 
 use crate::tools::{Desktop, Tools, Window};
+use crate::ui::approval::claim;
 
 /// A source of one window's frames.
 pub trait Capture: Send + Sync + 'static {
     /// Frames go to `sink` until the returned guard is dropped.
-    fn watch(&self, window_id: u32, sink: FrameSink) -> Result<Box<dyn Send + Sync>, ErrorCode>;
+    fn watch(
+        &self,
+        window_id: u32,
+        pid: i32,
+        sink: FrameSink,
+    ) -> Result<Box<dyn Send + Sync>, ErrorCode>;
 }
 
 /// Holds only the newest, so a slow reader costs no memory.
@@ -28,13 +34,23 @@ struct Watched {
     app: AppIdentity,
     /// The size the source was started for.
     size: (u32, u32),
-    /// `None` while the window is minimized.
+    /// `None` while the window is minimized, or after the source failed.
     source: Option<Source>,
+    /// The source gave up; the next look at the windows says why.
+    failed: bool,
 }
 
 struct Source {
     frames: watch::Receiver<Option<Latest>>,
     _capture: Box<dyn Send + Sync>,
+}
+
+impl Watched {
+    /// A closing window often fails its stream before it leaves the list.
+    fn fail(&mut self) {
+        self.source = None;
+        self.failed = true;
+    }
 }
 
 #[derive(Default)]
@@ -119,6 +135,9 @@ impl Feed {
             Some(NoFrames::Gone)
         } else if !tools.gate.is_visible(&watched.app) {
             Some(NoFrames::NotApproved)
+        } else if watched.failed {
+            // Still listed, or the windows could not be listed.
+            Some(NoFrames::Failed)
         } else {
             None
         };
@@ -163,7 +182,7 @@ impl Feed {
             None
         } else {
             let (sink, frames) = watch::channel(None);
-            let Ok(guard) = capture.watch(window_id, sink) else {
+            let Ok(guard) = capture.watch(window_id, window.pid, sink) else {
                 events.push(no_frames(window_id, NoFrames::Failed));
                 return;
             };
@@ -178,6 +197,7 @@ impl Feed {
             app: window.app.clone(),
             size: window.size,
             source,
+            failed: false,
         });
     }
 
@@ -205,7 +225,14 @@ impl Feed {
             return Some(no_frames(window_id, NoFrames::NotApproved));
         }
         let event = match latest {
-            _ if !alive => no_frames(window_id, NoFrames::Failed),
+            Some(Latest::None(NoFrames::Failed)) => {
+                watched.fail();
+                return None;
+            }
+            _ if !alive => {
+                watched.fail();
+                return None;
+            }
             Some(Latest::Frame(frame)) => return Some(Event::Frame(frame)),
             Some(Latest::None(reason)) => no_frames(window_id, reason),
             None => return None,
@@ -224,7 +251,7 @@ fn approved<D: Desktop, A: Approver>(tools: &Tools<D, A>, listed: &[Window]) -> 
             window_id: w.window_id,
             app: w.app.name.clone(),
             bundle_id: w.app.bundle_id.clone().unwrap_or_default(),
-            title: w.title.clone(),
+            title: claim(&w.title),
         })
         .collect()
 }

@@ -30,7 +30,9 @@ A host app (Dozer) can show what agents do and control the helper over the same
 socket, as the `Controller` role. The helper accepts that role only from a
 process that is `com.byteboy.dozer`, signed with the helper's own certificate,
 with the hardened runtime. A host should check the helper the same way before
-launching it (`ladder_codesign::verify_at`).
+launching it (`ladder_codesign::verify_at`), and send `hello` with
+`ladder_proto::PROTOCOL_VERSION`: any other version is refused, and a host that
+gets a different one back should not go on.
 
 Requests, on top of the menu-bar ones (status, stop, resume):
 

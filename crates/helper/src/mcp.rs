@@ -336,9 +336,10 @@ impl ServerHandler for Proxy {
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         // From the request itself, or else from the handshake: newer clients
         // send no handshake.
-        let client = context
-            .client_info()
-            .map_or_else(|| "unknown".into(), |i| i.name);
+        let client = caller(
+            std::env::var(CLIENT_NAME_ENV).ok(),
+            context.client_info().map(|i| i.name),
+        );
         let args = serde_json::Value::Object(request.arguments.unwrap_or_default()).to_string();
         let result = tokio::select! {
             result = self.call(&client, &request.name, args) => result,
@@ -348,6 +349,18 @@ impl ServerHandler for Proxy {
         };
         Ok(result.into())
     }
+}
+
+/// Set in the MCP entry by whoever writes it, for clients whose handshake does
+/// not say who they are (CodeBuddy sends the entry's name). Self-claimed, like
+/// the handshake.
+const CLIENT_NAME_ENV: &str = "LADDER_CLIENT_NAME";
+
+fn caller(given: Option<String>, handshake: Option<String>) -> String {
+    given
+        .filter(|name| !name.is_empty())
+        .or(handshake)
+        .unwrap_or_else(|| "unknown".into())
 }
 
 /// Serves MCP on stdin and stdout until the client goes away.
@@ -363,6 +376,14 @@ pub async fn run(proxy: Proxy) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_in_the_entry_wins_over_the_handshake() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(caller(some("codebuddy"), some("ladder")), "codebuddy");
+        assert_eq!(caller(some(""), some("claude-code")), "claude-code");
+        assert_eq!(caller(None, None), "unknown");
+    }
     use crate::paths::prepare_socket;
     use ladder_proto::{Decoder, ErrorCode, Image, Message, Reply, Request, ToolOutput, encode};
     use std::sync::{

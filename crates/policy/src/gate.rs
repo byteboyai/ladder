@@ -65,6 +65,16 @@ pub struct ApprovalAsk {
     /// Self-reported by the caller, shown as a claim.
     pub claimed_client: String,
     pub claimed_cwd: Option<String>,
+    /// The hosted session the caller runs in, checked by the helper itself.
+    pub host_alias: Option<String>,
+}
+
+/// Who is asking.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Requester<'a> {
+    pub client: &'a str,
+    pub cwd: Option<&'a str>,
+    pub host_alias: Option<&'a str>,
 }
 
 pub trait Approver: Send + Sync {
@@ -123,8 +133,7 @@ impl<A: Approver> Gate<A> {
         conn: u64,
         access: Access,
         app: &AppIdentity,
-        client: &str,
-        cwd: Option<&str>,
+        from: Requester<'_>,
     ) -> Verdict {
         if is_forbidden(app) {
             return Verdict::Forbidden;
@@ -141,8 +150,9 @@ impl<A: Approver> Gate<A> {
             .ask(ApprovalAsk {
                 access,
                 app: app.clone(),
-                claimed_client: client.to_owned(),
-                claimed_cwd: cwd.map(str::to_owned),
+                claimed_client: from.client.to_owned(),
+                claimed_cwd: from.cwd.map(str::to_owned),
+                host_alias: from.host_alias.map(str::to_owned),
             })
             .await;
         drop(asking);
@@ -198,6 +208,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn from(client: &str) -> Requester<'_> {
+        Requester {
+            client,
+            ..Default::default()
+        }
+    }
     use crate::app;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::sync::Semaphore;
@@ -248,7 +265,7 @@ mod tests {
         let fake = Fake::new(ApprovalChoice::ThisConnection);
         let gate = Gate::new(fake.clone());
         let verdict = gate
-            .check(1, Access::View, &app("com.apple.Terminal", "s"), "c", None)
+            .check(1, Access::View, &app("com.apple.Terminal", "s"), from("c"))
             .await;
         assert_eq!(verdict, Verdict::Forbidden);
         assert_eq!(fake.asked(), 0);
@@ -260,16 +277,16 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(fake.asked(), 1);
         assert_eq!(
-            gate.check(2, Access::View, &a, "c", None).await,
+            gate.check(2, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(fake.asked(), 2);
@@ -281,16 +298,16 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(fake.asked(), 1);
         assert_eq!(
-            gate.check(2, Access::View, &a, "c", None).await,
+            gate.check(2, Access::View, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(fake.asked(), 2);
@@ -302,11 +319,11 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(fake.asked(), 2);
@@ -319,7 +336,7 @@ mod tests {
         let spawn = || {
             let gate = gate.clone();
             tokio::spawn(async move {
-                gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                gate.check(1, Access::View, &app("com.a", "s"), from("c"))
                     .await
             })
         };
@@ -340,7 +357,7 @@ mod tests {
         let task = {
             let gate = gate.clone();
             tokio::spawn(async move {
-                gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                gate.check(1, Access::View, &app("com.a", "s"), from("c"))
                     .await
             })
         };
@@ -351,7 +368,7 @@ mod tests {
         fake.open.add_permits(1);
         assert_eq!(task.await.unwrap(), Verdict::Denied);
         assert_eq!(
-            gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+            gate.check(1, Access::View, &app("com.a", "s"), from("c"))
                 .await,
             Verdict::Denied
         );
@@ -363,11 +380,11 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let editor = app("com.a", "s");
         assert!(!gate.is_visible(&editor));
-        gate.check(1, Access::View, &editor, "c", None).await;
+        gate.check(1, Access::View, &editor, from("c")).await;
         assert!(gate.is_visible(&editor));
         assert!(!gate.is_visible(&app("com.a", "other-signature")));
         fake.answer(ApprovalChoice::Deny);
-        gate.check(2, Access::View, &app("com.b", "s"), "c", None)
+        gate.check(2, Access::View, &app("com.b", "s"), from("c"))
             .await;
         assert!(!gate.is_visible(&app("com.b", "s")));
         gate.drop_connection(1);
@@ -382,7 +399,7 @@ mod tests {
         let question = tokio::spawn({
             let gate = gate.clone();
             async move {
-                gate.check(1, Access::View, &app("com.a", "s"), "c", None)
+                gate.check(1, Access::View, &app("com.a", "s"), from("c"))
                     .await
             }
         });
@@ -397,7 +414,7 @@ mod tests {
         let left = tokio::spawn({
             let gate = gate.clone();
             async move {
-                gate.check(2, Access::View, &app("com.a", "s"), "c", None)
+                gate.check(2, Access::View, &app("com.a", "s"), from("c"))
                     .await
             }
         });
@@ -415,11 +432,11 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(
-            gate.check(1, Access::Operate, &a, "c", None).await,
+            gate.check(1, Access::Operate, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(*fake.seen.lock().unwrap(), [Access::View, Access::Operate]);
@@ -431,11 +448,11 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::Operate, &a, "c", None).await,
+            gate.check(1, Access::Operate, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(fake.asked(), 1);
@@ -447,20 +464,20 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         fake.answer(ApprovalChoice::Deny);
         assert_eq!(
-            gate.check(1, Access::Operate, &a, "c", None).await,
+            gate.check(1, Access::Operate, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(
-            gate.check(1, Access::Operate, &a, "c", None).await,
+            gate.check(1, Access::Operate, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Allowed
         );
         assert_eq!(fake.asked(), 2);
@@ -472,11 +489,11 @@ mod tests {
         let gate = Gate::new(fake.clone());
         let a = app("com.a", "s");
         assert_eq!(
-            gate.check(1, Access::View, &a, "c", None).await,
+            gate.check(1, Access::View, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(
-            gate.check(1, Access::Operate, &a, "c", None).await,
+            gate.check(1, Access::Operate, &a, from("c")).await,
             Verdict::Denied
         );
         assert_eq!(fake.asked(), 1);

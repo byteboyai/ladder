@@ -4,7 +4,7 @@ mod forbidden;
 mod gate;
 
 pub use forbidden::is_forbidden;
-pub use gate::{Access, ApprovalAsk, ApprovalChoice, Approver, Gate, Verdict};
+pub use gate::{Access, ApprovalAsk, ApprovalChoice, Approver, Gate, Requester, Verdict};
 
 /// An app as approval sees it: the same bundle id under another code signature
 /// is another app.

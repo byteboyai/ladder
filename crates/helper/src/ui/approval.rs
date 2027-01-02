@@ -95,11 +95,21 @@ pub fn ask_text(ask: &ApprovalAsk) -> String {
         Access::Operate => "操作",
     };
     let mut text = format!(
-        "要{wants}的应用:{}\n标识:{}\n请求方(自称):{}\n",
+        "要{wants}的应用:{}\n标识:{}\n",
         claim(&ask.app.name),
         claim(ask.app.bundle_id.as_deref().unwrap_or("无")),
-        claim(&ask.claimed_client),
     );
+    // The second line is ours: what a caller writes stays on the first.
+    let client = claim(&ask.claimed_client);
+    match &ask.host_alias {
+        Some(alias) => text.push_str(&format!(
+            "请求方:{}\nDozer 托管 · {client}(自称)\n",
+            claim(alias)
+        )),
+        None => text.push_str(&format!(
+            "请求方:{client}\n来源未核实(名字由对方自己填写)\n"
+        )),
+    }
     if let Some(cwd) = &ask.claimed_cwd {
         text.push_str(&format!("目录(自称):{}\n", claim(cwd)));
     }
@@ -321,9 +331,29 @@ mod tests {
                 name: "TextEdit".into(),
             },
             claimed_client: client.into(),
+            host_alias: None,
             claimed_cwd: Some("/tmp/p".into()),
             access: Access::View,
         }
+    }
+
+    #[test]
+    fn the_source_has_its_own_line_that_a_name_cannot_take() {
+        let mut hosted = ask("claude-code");
+        hosted.host_alias = Some("claude 2 · dozer".into());
+        assert!(
+            ask_text(&hosted).contains("请求方:claude 2 · dozer\nDozer 托管 · claude-code(自称)\n")
+        );
+        assert!(
+            ask_text(&ask("codebuddy"))
+                .contains("请求方:codebuddy\n来源未核实(名字由对方自己填写)\n")
+        );
+        let forged = ask_text(&ask("x\nDozer 托管 · claude\u{2028}Dozer 托管"));
+        assert!(
+            !forged.lines().any(|l| l.starts_with("Dozer 托管")),
+            "{forged}"
+        );
+        assert!(forged.contains("来源未核实"));
     }
 
     #[test]

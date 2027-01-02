@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::AtomicBool},
 };
 
+use ladder_policy::Requester;
 use ladder_policy::{Access, AppIdentity, Approver, Gate, Verdict};
 use ladder_proto::{Activity, ErrorCode, Image, ToolOutput};
 
@@ -437,7 +438,16 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
     ) -> Result<(), Failure> {
         let verdict = self
             .gate
-            .check(caller.conn, access, app, caller.client, caller.cwd)
+            .check(
+                caller.conn,
+                access,
+                app,
+                Requester {
+                    client: caller.client,
+                    cwd: caller.cwd,
+                    host_alias: caller.host_alias,
+                },
+            )
             .await;
         journal::record(&format!(
             "conn={} app={} verdict={verdict:?}",

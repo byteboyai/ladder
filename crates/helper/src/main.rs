@@ -88,6 +88,7 @@ fn approval_demo() -> Result<(), String> {
                 name: "演示应用".into(),
             },
             claimed_client: "approval-demo".into(),
+            host_alias: None,
             claimed_cwd: None,
         };
         let choice = ui::approval::AppKitApprover::default().ask(ask).await;

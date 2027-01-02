@@ -53,6 +53,9 @@ pub enum Request {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedSession {
     pub root_pid: u32,
+    /// When that process started, in microseconds since the epoch, so a
+    /// later process with the same id is not taken for it.
+    pub root_started: u64,
     /// The name the user knows it by.
     pub alias: String,
 }
@@ -195,6 +198,7 @@ mod hosted_tests {
         let request = Request::Sessions {
             sessions: vec![HostedSession {
                 root_pid: 42,
+                root_started: 1,
                 alias: "claude 2 · dozer".into(),
             }],
         };

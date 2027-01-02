@@ -880,6 +880,7 @@ mod tests {
         // This test process is on both ends, so it is the root to register.
         let sessions = vec![ladder_proto::HostedSession {
             root_pid: std::process::id(),
+            root_started: crate::origin::process(std::process::id()).unwrap().started,
             alias: "claude · dozer".into(),
         }];
         let reply = controller.call(Request::Sessions { sessions }).await;

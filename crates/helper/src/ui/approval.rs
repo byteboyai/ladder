@@ -14,8 +14,8 @@ use objc2::{
     runtime::AnyObject, sel,
 };
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSButton, NSEventType, NSFloatingWindowLevel, NSPanel,
-    NSTextField, NSWindowStyleMask,
+    NSApplication, NSBackingStoreType, NSButton, NSEventType, NSFloatingWindowLevel,
+    NSLineBreakMode, NSPanel, NSTextField, NSWindowStyleMask,
 };
 use objc2_core_graphics::{CGEvent, CGEventField};
 use objc2_foundation::{NSObject, NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
@@ -53,13 +53,15 @@ pub fn accepts_click(shown_for: Duration, source_pid: i64, choice: ApprovalChoic
 /// Caller-controlled text on one short line: no control, separator or
 /// direction-override characters that could fake parts of the window.
 pub(crate) fn claim(text: &str) -> String {
-    let mut clean: String = text
+    let kept: String = text
         .chars()
         .filter(|c| {
-            !c.is_control()
-                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            !matches!(c, '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+                && !c.is_control()
         })
         .collect();
+    // Runs of spaces, wide ones included, would push text onto a line of its own.
+    let mut clean = kept.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some((end, _)) = clean.char_indices().nth(MAX_CLAIM_CHARS) {
         clean.truncate(end);
         clean.push('…');
@@ -232,9 +234,14 @@ fn show(
     let Some(content) = panel.contentView() else {
         return;
     };
-    let label = NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm);
-    label.setFrame(rect(20.0, 158.0, 400.0, 138.0));
-    content.addSubview(&label);
+    // One label per line, never wrapped: a long name cannot spill into what
+    // reads as a line of the window's own.
+    for (row, line) in text.lines().enumerate() {
+        let label = NSTextField::labelWithString(&NSString::from_str(line), mtm);
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        label.setFrame(rect(20.0, 274.0 - 24.0 * row as f64, 400.0, 20.0));
+        content.addSubview(&label);
+    }
     let warning = NSTextField::wrappingLabelWithString(&NSString::from_str(warning), mtm);
     warning.setFrame(rect(20.0, 58.0, 400.0, 92.0));
     content.addSubview(&warning);
@@ -335,6 +342,13 @@ mod tests {
             claimed_cwd: Some("/tmp/p".into()),
             access: Access::View,
         }
+    }
+
+    #[test]
+    fn a_name_cannot_push_text_away_with_wide_or_invisible_characters() {
+        let name = format!("claude{}Dozer 托管", "\u{3000}".repeat(24));
+        assert_eq!(claim(&name), "claude Dozer 托管");
+        assert_eq!(claim("a \u{a0}\t b\u{61c}\u{2060}\u{feff}c"), "a bc");
     }
 
     #[test]

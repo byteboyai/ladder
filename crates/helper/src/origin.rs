@@ -104,14 +104,16 @@ impl Hosted {
         let mut roots = self.roots();
         roots.retain(|_, root| root.owner != owner);
         for session in sessions {
-            let Some(found) = (self.lookup)(session.root_pid) else {
+            if (self.lookup)(session.root_pid)
+                .is_none_or(|found| found.started != session.root_started)
+            {
                 continue;
-            };
+            }
             roots.insert(
                 session.root_pid,
                 Root {
                     owner,
-                    started: found.started,
+                    started: session.root_started,
                     alias: session.alias,
                 },
             );
@@ -167,6 +169,7 @@ mod tests {
         vec![HostedSession {
             root_pid: 20,
             alias: "claude 2 · dozer".into(),
+            root_started: 7,
         }]
     }
 
@@ -185,6 +188,15 @@ mod tests {
         let mut hosted = Hosted::new(table);
         hosted.replace(1, one());
         hosted.lookup = restarted;
+        assert_eq!(hosted.alias_of(40), None);
+    }
+
+    #[test]
+    fn a_list_sent_again_does_not_adopt_the_process_that_took_the_id() {
+        let mut hosted = Hosted::new(table);
+        hosted.replace(1, one());
+        hosted.lookup = restarted;
+        hosted.replace(1, one());
         assert_eq!(hosted.alias_of(40), None);
     }
 

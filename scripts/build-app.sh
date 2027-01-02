@@ -20,8 +20,9 @@ for line in sys.stdin:
 TARGET="$(cargo metadata --format-version 1 --no-deps | /usr/bin/python3 -I -c 'import json,sys;print(json.load(sys.stdin)["target_directory"])')"
 APP="$TARGET/bundle/Ladder AI Helper.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/ladder"
+cp app/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 cp app/Info.plist "$APP/Contents/Info.plist"
 # The local identity lives in a keychain that is unlocked only to sign.
 KEYCHAIN="$HOME/Library/Keychains/byteboy-signing.keychain-db"

@@ -6,6 +6,7 @@
   <key>CFBundleName</key><string>Ladder AI Helper</string>
   <key>CFBundleDisplayName</key><string>Ladder AI Helper</string>
   <key>CFBundleExecutable</key><string>ladder</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.3.0</string>
   <key>CFBundleVersion</key><string>7</string>

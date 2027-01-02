@@ -1,7 +1,7 @@
 //! Frames of one window, from ScreenCaptureKit. Nothing is written to disk.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex, PoisonError,
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
@@ -80,22 +80,34 @@ fn may_hold_picture(status: Option<SCFrameStatus>) -> bool {
 }
 
 /// Rows of `bytes_per_row` bytes, the first `width * 4` of each being pixels.
-fn jpeg(bgra: &[u8], width: u32, height: u32, bytes_per_row: usize) -> Option<String> {
+/// Returns those pixels without the padding.
+fn pack(bgra: &[u8], width: u32, height: u32, bytes_per_row: usize) -> Option<Vec<u8>> {
     let row = width as usize * 4;
-    let (wide, high) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
-    if row == 0 || high == 0 || bytes_per_row < row {
+    if row == 0 || height == 0 || bytes_per_row < row {
         return None;
     }
     let mut pixels = Vec::with_capacity(row * height as usize);
     for line in bgra.chunks(bytes_per_row).take(height as usize) {
         pixels.extend_from_slice(line.get(..row)?);
     }
-    if pixels.len() != row * height as usize {
-        return None;
+    (pixels.len() == row * height as usize).then_some(pixels)
+}
+
+/// Whether this picture differs from the one before it, which it replaces. The
+/// stream repeats a still window at the full frame rate.
+fn changed(last: &mut (u32, Vec<u8>), width: u32, pixels: Vec<u8>) -> bool {
+    if last.0 == width && last.1 == pixels {
+        return false;
     }
+    *last = (width, pixels);
+    true
+}
+
+fn jpeg(pixels: &[u8], width: u32, height: u32) -> Option<String> {
+    let (wide, high) = (u16::try_from(width).ok()?, u16::try_from(height).ok()?);
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, JPEG_QUALITY)
-        .encode(&pixels, wide, high, jpeg_encoder::ColorType::Bgra)
+        .encode(pixels, wide, high, jpeg_encoder::ColorType::Bgra)
         .ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(out))
 }
@@ -178,6 +190,7 @@ fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<(SCStream, Arc<Tal
     let mut stream = SCStream::new_with_delegate(&filter, &configuration, callbacks);
     let tally = Arc::new(Tally::default());
     let seen = tally.clone();
+    let last = Mutex::new((0, Vec::new()));
     let registered = stream.add_output_handler(
         move |sample: screencapturekit::cm::CMSampleBuffer, _: SCStreamOutputType| {
             seen.samples.fetch_add(1, Ordering::Relaxed);
@@ -195,8 +208,17 @@ fn start(window_id: u32, pid: i32, sink: FrameSink) -> Result<(SCStream, Arc<Tal
                 return;
             };
             let (width, height) = (pixels.width() as u32, pixels.height() as u32);
-            let Some(jpeg_base64) = jpeg(pixels.as_slice(), width, height, pixels.bytes_per_row())
+            let Some(packed) = pack(pixels.as_slice(), width, height, pixels.bytes_per_row())
             else {
+                seen.miss(&seen.unreadable, window_id, "not readable");
+                return;
+            };
+            let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
+            if !changed(&mut last, width, packed) {
+                seen.skipped.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let Some(jpeg_base64) = jpeg(&last.1, width, height) else {
                 seen.miss(&seen.unreadable, window_id, "not encoded");
                 return;
             };
@@ -253,12 +275,23 @@ mod tests {
     }
 
     #[test]
-    fn jpeg_skips_the_padding_of_each_row() {
+    fn packing_skips_the_padding_of_each_row() {
         // Two rows of two pixels, four bytes of padding after each.
         let bgra = [128u8; 24];
-        let encoded = jpeg(&bgra, 2, 2, 12).unwrap();
-        assert!(encoded.starts_with("/9j/"), "{encoded}");
-        assert!(jpeg(&bgra, 2, 3, 12).is_none());
-        assert!(jpeg(&bgra, 4, 2, 12).is_none());
+        let packed = pack(&bgra, 2, 2, 12).unwrap();
+        assert_eq!(packed.len(), 16);
+        assert!(jpeg(&packed, 2, 2).unwrap().starts_with("/9j/"));
+        assert!(pack(&bgra, 2, 3, 12).is_none());
+        assert!(pack(&bgra, 4, 2, 12).is_none());
+    }
+
+    #[test]
+    fn a_still_picture_is_passed_on_once() {
+        let mut last = (0, Vec::new());
+        assert!(changed(&mut last, 2, vec![1; 16]));
+        assert!(!changed(&mut last, 2, vec![1; 16]));
+        assert!(changed(&mut last, 2, vec![2; 16]));
+        // The same bytes in another shape are another picture.
+        assert!(changed(&mut last, 4, vec![2; 16]));
     }
 }

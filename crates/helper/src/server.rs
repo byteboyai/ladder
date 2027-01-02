@@ -17,6 +17,7 @@ use tokio::{
     sync::mpsc,
 };
 
+use crate::origin::{self, Hosted};
 use crate::{
     journal,
     publish::{Capture, Feed},
@@ -26,6 +27,8 @@ use crate::{
 
 pub struct Helper<D, A: Approver> {
     tools: Tools<D, A>,
+    /// The sessions a controller says it hosts.
+    hosted: Hosted,
     /// Is the peer a host allowed to take the Controller role?
     is_controller: fn(&StdUnixStream) -> bool,
     stopped: AtomicBool,
@@ -44,6 +47,7 @@ impl<D: Desktop, A: Approver + 'static> Helper<D, A> {
     ) -> Self {
         Self {
             tools: Tools::new(desktop, gate),
+            hosted: Hosted::new(origin::process),
             is_controller,
             stopped: AtomicBool::new(false),
             stop_marker: None,
@@ -117,6 +121,8 @@ struct Session {
     role: Role,
     client: String,
     cwd: Option<String>,
+    /// The process on the other end.
+    peer: Option<u32>,
 }
 
 pub async fn run<D: Desktop, A: Approver + 'static>(
@@ -151,6 +157,7 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         return;
     };
     let trusted_host = (helper.is_controller)(&stream);
+    let peer = origin::peer_pid(&stream);
     let Ok(stream) = UnixStream::from_std(stream) else {
         return;
     };
@@ -164,6 +171,7 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         helper.clone(),
         conn,
         trusted_host,
+        peer,
         presence.clone(),
     ));
     let reader = async {
@@ -199,6 +207,7 @@ async fn serve<D: Desktop, A: Approver + 'static>(stream: UnixStream, helper: Ar
         _ = &mut worker => {}
     }
     helper.tools.drop_connection(conn);
+    helper.hosted.drop_owner(conn);
     journal::record(&format!("conn={conn} closed"));
 }
 
@@ -208,6 +217,7 @@ async fn handle<D: Desktop, A: Approver + 'static>(
     helper: Arc<Helper<D, A>>,
     conn: u64,
     trusted_host: bool,
+    peer: Option<u32>,
     presence: Arc<Presence>,
 ) {
     let mut session: Option<Session> = None;
@@ -267,6 +277,7 @@ async fn handle<D: Desktop, A: Approver + 'static>(
                                 role,
                                 client: client_name,
                                 cwd,
+                                peer,
                             });
                             Reply::Hello {
                                 version: PROTOCOL_VERSION,
@@ -297,6 +308,10 @@ async fn handle<D: Desktop, A: Approver + 'static>(
                             Reply::Ok
                         }
                         Request::Show { window_id } => show(&helper, window_id).await,
+                        Request::Sessions { sessions } => {
+                            helper.hosted.replace(session.conn, sessions);
+                            Reply::Ok
+                        }
                         Request::Quit => {
                             quit = true;
                             Reply::Ok
@@ -365,7 +380,10 @@ async fn answer<D: Desktop, A: Approver + 'static>(
 ) -> Reply {
     match request {
         Request::Tool { name, args_json } => {
+            // Asked each time: the host may register after the caller connects.
+            let host_alias = session.peer.and_then(|pid| helper.hosted.alias_of(pid));
             let caller = Caller {
+                host_alias: host_alias.as_deref(),
                 conn: session.conn,
                 client: &session.client,
                 cwd: session.cwd.as_deref(),
@@ -402,6 +420,7 @@ async fn answer<D: Desktop, A: Approver + 'static>(
         | Request::Unwatch
         | Request::Show { .. }
         | Request::Quit
+        | Request::Sessions { .. }
             if session.role != Role::Controller =>
         {
             error(failure(ErrorCode::Forbidden))
@@ -419,7 +438,8 @@ async fn answer<D: Desktop, A: Approver + 'static>(
         | Request::Watch { .. }
         | Request::Unwatch
         | Request::Show { .. }
-        | Request::Quit => error(failure(ErrorCode::Internal)),
+        | Request::Quit
+        | Request::Sessions { .. } => error(failure(ErrorCode::Internal)),
         Request::Hello { .. } => error(failure(ErrorCode::Version)),
     }
 }
@@ -852,6 +872,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_later_registration_names_an_agent_already_connected() {
+        let d = daemon("hosted", ApprovalChoice::ThisConnection, true);
+        let mut agent = Client::connect(&d, Role::Agent).await;
+        let mut controller = Client::connect(&d, Role::Controller).await;
+        assert_eq!(controller.call(Request::Subscribe).await, Reply::Ok);
+        // This test process is on both ends, so it is the root to register.
+        let sessions = vec![ladder_proto::HostedSession {
+            root_pid: std::process::id(),
+            alias: "claude · dozer".into(),
+        }];
+        let reply = controller.call(Request::Sessions { sessions }).await;
+        assert_eq!(reply, Reply::Ok);
+        output(agent.tool("computer_observe", r#"{"window_id":1}"#).await);
+        let event = controller.event(|e| matches!(e, Event::Activity(_))).await;
+        let Event::Activity(entry) = event else {
+            unreachable!()
+        };
+        assert_eq!(entry.host_alias.as_deref(), Some("claude · dozer"));
+    }
+
+    #[tokio::test]
     async fn first_message_must_be_hello_with_matching_version() {
         let d = daemon("hello", ApprovalChoice::ThisConnection, false);
         let mut skipped = Client::raw(&d).await;
@@ -1170,6 +1211,9 @@ mod tests {
             Request::Unwatch,
             Request::Show { window_id: 1 },
             Request::Quit,
+            Request::Sessions {
+                sessions: Vec::new(),
+            },
         ] {
             assert_eq!(code(agent.call(request).await), ErrorCode::Forbidden);
         }

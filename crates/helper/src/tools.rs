@@ -141,6 +141,8 @@ pub struct Caller<'a> {
     pub conn: u64,
     pub client: &'a str,
     pub cwd: Option<&'a str>,
+    /// The hosted session the caller runs in.
+    pub host_alias: Option<&'a str>,
     /// Held while input is being sent, so that leaving does not cut it off.
     pub input: &'a tokio::sync::Mutex<()>,
     pub gone: &'a AtomicBool,
@@ -235,6 +237,7 @@ impl<D: Desktop, A: Approver> Tools<D, A> {
     ) -> Result<ToolOutput, Failure> {
         let mut entry = Activity {
             client: claim(caller.client),
+            host_alias: caller.host_alias.map(claim),
             tool: claim(name),
             ..Default::default()
         };

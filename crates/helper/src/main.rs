@@ -7,6 +7,7 @@ mod focus;
 mod identity_cache;
 mod journal;
 mod mcp;
+mod origin;
 mod paths;
 mod permissions;
 mod publish;

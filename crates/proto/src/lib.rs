@@ -42,6 +42,19 @@ pub enum Request {
     },
     /// Reply, then exit, so that the host can start the helper afresh.
     Quit,
+    /// Controller only: every session the host runs right now. Replaces the
+    /// list sent before; it goes with the connection.
+    Sessions {
+        sessions: Vec<HostedSession>,
+    },
+}
+
+/// A terminal session of the host, by the process at its root.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedSession {
+    pub root_pid: u32,
+    /// The name the user knows it by.
+    pub alias: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,6 +164,9 @@ pub struct Activity {
     pub outcome: String,
     /// Where a click by position landed, in thousandths of the window.
     pub at_permille: Option<(u16, u16)>,
+    /// The hosted session the caller ran in, if it ran in one.
+    #[serde(default)]
+    pub host_alias: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -168,4 +184,28 @@ pub enum NoFrames {
     Minimized,
     NotApproved,
     Failed,
+}
+
+#[cfg(test)]
+mod hosted_tests {
+    use super::*;
+
+    #[test]
+    fn sessions_round_trips() {
+        let request = Request::Sessions {
+            sessions: vec![HostedSession {
+                root_pid: 42,
+                alias: "claude 2 · dozer".into(),
+            }],
+        };
+        let text = serde_json::to_string(&request).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+    }
+
+    #[test]
+    fn activity_without_host_alias_still_decodes() {
+        let old = r#"{"seq":1,"at_ms":2,"client":"c","app":"a","window_id":null,"tool":"t","outcome":"ok","at_permille":null}"#;
+        let activity: Activity = serde_json::from_str(old).unwrap();
+        assert_eq!(activity.host_alias, None);
+    }
 }

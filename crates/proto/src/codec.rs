@@ -124,6 +124,7 @@ mod tests {
                 tool: "computer_click".into(),
                 outcome: "unverified".into(),
                 at_permille: Some((500, 250)),
+                host_alias: None,
             }),
             Event::Frame(Frame {
                 window_id: 3,
